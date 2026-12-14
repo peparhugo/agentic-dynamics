@@ -141,7 +141,7 @@ export function aioSubmitFlags(
 
 export default tool({
   description:
-    "Run an agent_task workflow (the execute phase of the spec/compiler DAG) against a goal inside a git worktree, committing + ledgering each phase. With orchestrator=true (the DEFAULT), the run is SUBMITTED through the durable fleet path (fleet:commands → spawn-wrapper consumer → host-side launch broker → docker compose), carrying source/spec identity (spec_sha256), continuation identity (resume/parent_run_id), and the admission settings — a submit immediately yields a durable job identity, and the same identity supports observation (fleet:jobs board, control packet) and continuation. With orchestrator=false the run executes in-process (an explicitly requested deterministic local run).",
+    "Run an agent_task workflow against a goal inside a git worktree. The DEFAULT is the host path: one process, python3 scripts/run_workflow.py, in the given worktree. It hashes the spec before launch and forwards resume, parent-run-id, and the process admission environment. orchestrator=true is the explicit Docker fleet path, not the accidental one.",
   args: {
     spec: tool.schema.string().describe("Path to an ExperimentSpec OR a workflow-v1 YAML"),
     goal: tool.schema.string().describe("Feature/task prompt (substituted for {goal})"),
@@ -177,8 +177,8 @@ export default tool({
     admission_hard_cap_usd: tool.schema.number().optional().describe(
       "Per-lease dollar ceiling for per-token models.",
     ),
-    orchestrator: tool.schema.boolean().optional().default(true).describe(
-      "Run through the durable containerized path (fleet submit) — the DEFAULT per the project rules. Pass false only for an explicitly requested deterministic local run.",
+    orchestrator: tool.schema.boolean().optional().default(false).describe(
+      "Docker fleet submit. Default false: run on the host in the worktree. Pass true only to opt into compose.",
     ),
   },
   async execute(args, ctx) {
@@ -219,63 +219,24 @@ export default tool({
         // the given worktree and still needs it explicitly.
         return {
           output:
-            "in-process runs need an explicit workdir — the fleet preparation path applies " +
-            "to durable submits (orchestrator=true).",
+            "host runs need an explicit workdir — pass orchestrator=true only to opt into Docker.",
           metadata: { exit_code: 2, execution_mode: "in-process" },
         }
       }
-      if (isAioAgent(String(ctx.agent ?? ""))) {
-        // The AIO local exception (Unit D repair): an in-process run is permitted only for a
-        // VERIFIED DETERMINISTIC workflow AND only when the same binding/scope gate the
-        // durable path uses passes — checked through the REAL validator, so an agent workflow
-        // refuses BEFORE any local execution. Conversation capacity is NOT part of the
-        // refusal (2026-09-16 policy): the validator reports it as advisory diagnostics.
-        const checkRequest = {
-          spec: args.spec,
-          goal: args.goal,
-          model: args.model,
-          workdir: args.workdir,
-          actor: "aio",
-          aio: {
-            native_session_id: String(ctx.sessionID ?? ""),
-            agent: String(ctx.agent ?? ""),
-            binding_id: aioFlags[aioFlags.indexOf("--binding-id") + 1] ?? "",
-            task_revision: Number(aioFlags[aioFlags.indexOf("--task-revision") + 1] ?? 0),
-          },
-        }
-        const validation = await commandRunner(
-          ["python3", "scripts/fleet/spawn_wrapper.py", "validate-submit",
-           "--require-deterministic"],
-          ctx.directory,
-          JSON.stringify(checkRequest),
-        )
-        let verdict: {
-          ok?: boolean
-          errors?: string[]
-          aio_capacity?: Record<string, unknown>
-        } | null = null
-        try {
-          const parsed = JSON.parse(validation.stdout.trim())
-          verdict = parsed && typeof parsed === "object" ? parsed : null
-        } catch {
-          verdict = null
-        }
-        aioCapacity = verdict?.aio_capacity ?? null
-        if (!verdict || verdict.ok !== true) {
-          return {
-            output:
-              "AIO in-process run refused: " +
-              ((verdict?.errors ?? []).join("; ") ||
-                `the deterministic/binding validator is unavailable (exit ${validation.exitCode})`),
-            metadata: {
-              exit_code: 2,
-              execution_mode: "in-process",
-              aio_capacity: aioCapacity,
-            },
-          }
+      const digest = await commandRunner(
+        ["python3", "-c",
+         "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())",
+         args.spec],
+        ctx.directory,
+      )
+      const specSha = digest.stdout.trim()
+      if (specSha.length !== 64) {
+        return {
+          output: `spec identity unavailable for ${args.spec} (got "${specSha}") — refusing to run without the source digest`,
+          metadata: { exit_code: 2, execution_mode: "host" },
         }
       }
-      // The explicitly requested in-process mode (a lab execution, a deterministic replay).
+      // Host path. One process reads the file it just hashed. Docker is not involved.
       const flags: string[] = [
         "--spec", args.spec,
         "--goal", args.goal,
@@ -289,6 +250,7 @@ export default tool({
       if (args.backend) flags.push("--backend", args.backend)
       if (args.no_commit) flags.push("--no-commit")
       if (args.resume) flags.push("--resume")
+      if (args.parent_run_id) flags.push("--parent-run-id", args.parent_run_id)
       const result = await commandRunner(["python3", "scripts/run_workflow.py", ...flags], ctx.directory)
       const output = result.stdout.trim()
       const err = result.stderr.trim()
@@ -297,7 +259,7 @@ export default tool({
       }
       return {
         output: output || `Workflow completed for goal "${args.goal}"`,
-        metadata: { spec: args.spec, model: args.model, workdir: args.workdir, resume: args.resume, aio_capacity: aioCapacity, timestamp: new Date().toISOString() },
+        metadata: { spec: args.spec, spec_sha256: specSha, model: args.model, workdir: args.workdir, resume: args.resume, parent_run_id: args.parent_run_id ?? "", execution_mode: "host", aio_capacity: aioCapacity, timestamp: new Date().toISOString() },
       }
     }
 
