@@ -30,7 +30,8 @@
   /** localStorage keys. Namespaced so a shared origin cannot collide with other tools. */
   const THEME_KEY = "control-room-theme"
   const DENSITY_KEY = "control-room-density"
-  const BOARD_KEY = "control-room-board"
+  const BOARD_KEY = "control-room-board-v2"
+  const HOME_BOARD = "operations"
 
   /** Query one shell element. Mirrors app.js's helper so both files read the same way. */
   function $(selector) {
@@ -149,12 +150,12 @@
    *  this once, after it has bound the board controls; a board already loaded is not clicked
    *  again (autoLoadBoard is idempotent by its own guards). */
   function initializeBoard() {
-    autoLoadBoard(document.body.dataset.board || readStored(BOARD_KEY) || "fleet")
+    autoLoadBoard(document.body.dataset.board || readStored(BOARD_KEY) || HOME_BOARD)
   }
 
   /** Activate one destination; unknown names fall back to the home board. */
   function showBoard(name) {
-    const board = BOARDS.includes(name) ? name : "fleet"
+    const board = BOARDS.includes(name) ? name : HOME_BOARD
     document.body.dataset.board = board
 
     for (const section of $$(".board")) {
@@ -433,7 +434,7 @@
     bindToggleLabels()
     setTheme(document.documentElement.dataset.theme)
     setDensity(readStored(DENSITY_KEY) || "comfortable")
-    showBoard(readStored(BOARD_KEY) || "fleet")
+    showBoard(readStored(BOARD_KEY) || HOME_BOARD)
   }
 
   const shell = {

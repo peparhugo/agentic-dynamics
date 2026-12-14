@@ -26,7 +26,12 @@ from dataclasses import asdict
 from typing import Any
 
 from agentic_dynamics.control.control_db import TERMINAL_RUN_STATES, RunState
-from agentic_dynamics.control.control_status import active_run_ref, build_packet, run_ref
+from agentic_dynamics.control.control_status import (
+    active_run_ref,
+    build_packet,
+    candidate_is_bound,
+    run_ref,
+)
 from agentic_dynamics.control.live import EVENT_LOG_MAX, EVENT_LOG_PREFIX
 from apps.control_room.services import run_evidence
 
@@ -739,6 +744,52 @@ def state_screens_from_runs(runs: list[Mapping[str, Any]]) -> list[dict[str, Any
     return screens
 
 
+_DECISION_PRIORITY = {"approve": 0, "promote": 1, "cancel": 2}
+
+
+def decision_rows(packet: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One human act per run, taken from the packet's ``safe_actions``.
+
+    A failed run is not a decision. An empty candidate is the words ``no candidate``,
+    never a promote. If a run has more than one legal action, the row keeps the one
+    the operator has to answer first: approve, then promote, then cancel.
+    """
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for block in ("active_runs", "promotable_runs", "awaiting_approvals"):
+        for entry in packet.get(block) or []:
+            if isinstance(entry, Mapping) and entry.get("run_id"):
+                by_id.setdefault(str(entry["run_id"]), entry)
+    chosen: dict[str, dict[str, Any]] = {}
+    for action in packet.get("safe_actions") or []:
+        if not isinstance(action, Mapping):
+            continue
+        name = str(action.get("action") or "")
+        run_id = str(action.get("run_id") or "")
+        if not run_id or name not in _DECISION_PRIORITY:
+            continue
+        current = chosen.get(run_id)
+        if (
+            current is not None
+            and _DECISION_PRIORITY[current["action"]] <= _DECISION_PRIORITY[name]
+        ):
+            continue
+        source = by_id.get(run_id, {})
+        sha = str(action.get("candidate_sha") or source.get("candidate_sha") or "").strip()
+        bound = candidate_is_bound(sha)
+        chosen[run_id] = {
+            "kind": name,
+            "action": name,
+            "run_id": run_id,
+            "spec_name": source.get("spec_name") or "",
+            "gate_id": action.get("gate_id") or "",
+            "candidate_sha": sha if bound else "",
+            "candidate": sha if bound else "no candidate",
+        }
+    return sorted(
+        chosen.values(), key=lambda row: (_DECISION_PRIORITY[row["action"]], row["run_id"])
+    )
+
+
 def order_run_refs(runs: list[Mapping[str, Any]], attention_ids: set[str]) -> list[dict[str, Any]]:
     """Order roster rows with server-owned attention priority and deterministic id ties."""
     return sorted(
@@ -790,7 +841,7 @@ def unavailable_snapshot(
     notes.append({"surface": "control_db", "reason": reason})
     unknown = {
         key: _named_count(None, available=False, reason=reason)
-        for key in ("active_runs", "decisions_owed", "promotable_runs")
+        for key in ("active_runs", "decisions_owed", "promotable_runs", "failed_run_count")
     }
     return {
         "schema": SCHEMA,
@@ -801,6 +852,7 @@ def unavailable_snapshot(
         },
         "summary": unknown,
         "attention": [],
+        "decisions": [],
         "active_runs": [],
         "promotable_runs": [],
         "unhealthy_workers": [],
@@ -822,11 +874,9 @@ def operational_snapshot(
 ) -> dict[str, Any]:
     """The room's operational view: packet, server-owned summaries, and state screens.
 
-    ``attention`` is the decisions-owed view: every awaiting approval (with the purpose the
-    operator owes) and every failed run, carrying the packet's own identifiers. It is a
-    projection of the packet, not a second source of truth — the parity test asserts the
-    identifiers match block-for-block.  All values needed by the browser roster are derived here;
-    the browser only formats and lays out these read-model values.
+    ``decisions`` is the resting list: one row per run the packet offers a human act for.
+    Failed runs are a count (``failed_run_count``), not decisions. ``attention`` is that
+    same list, so the board cannot treat a failure sample as work owed.
     """
     packet = build_packet(
         db,
@@ -836,14 +886,9 @@ def operational_snapshot(
         degraded=degraded or (),
     )
 
-    attention: list[dict[str, Any]] = []
-    for entry in packet.get("awaiting_approvals", []):
-        # pass-through with a discriminator: the packet's fields are carried verbatim.
-        attention.append({"kind": "approval", **dict(entry)})
-    for entry in packet.get("failed_runs", []):
-        attention.append({"kind": "failed", **dict(entry)})
-
-    attention_ids = {str(entry.get("run_id") or "") for entry in attention}
+    decisions = decision_rows(packet)
+    attention = decisions
+    attention_ids = {str(entry.get("run_id") or "") for entry in decisions}
     # `active_runs` is the packet's complete non-terminal block, including promotable.  Do not
     # append the separate promotable projection to it: that would duplicate those rows on screen.
     active_runs = [
@@ -869,8 +914,9 @@ def operational_snapshot(
     degraded_notes = list(packet.get("degraded", []))
     summary = {
         "active_runs": _named_count(len(active_runs), available=True),
-        "decisions_owed": _named_count(len(attention), available=True),
+        "decisions_owed": _named_count(len(decisions), available=True),
         "promotable_runs": _named_count(len(promotable_runs), available=True),
+        "failed_run_count": _named_count(int(packet.get("failed_run_count") or 0), available=True),
     }
 
     return {
@@ -881,6 +927,7 @@ def operational_snapshot(
             "repo_head_sha": packet.get("repo_head_sha"),
         },
         "attention": attention,
+        "decisions": decisions,
         # the packet's blocks flow through unchanged — the room renders what the authority
         # returned (or names it in ``degraded``), never a re-derivation.
         "summary": summary,
