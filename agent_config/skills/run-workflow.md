@@ -215,7 +215,7 @@ The world-model loop's phases communicate through FIXED-PATH notes (`notes/world
    any `requires` gap (instrument the missing information) before proceeding.
 2. Create/choose a git worktree at `--workdir`.
 3. **Default execution path: SUBMIT through the fleet — never compose by hand.** The AIO
-   submits a spec workflow with the `run_workflow` tool (`orchestrator: true` — its default)
+   submits a spec workflow with the `run_workflow` tool (`orchestrator: false` — the host default; pass true only to opt into Docker)
    or `scripts/fleet/fleet_manager.py submit`. The submit carries the spec's sha256
    (`--spec-sha256`), the continuation identity (`--resume --parent-run-id`), and the
    admission settings (`--admission-required`, `--campaign-budget-usd`,

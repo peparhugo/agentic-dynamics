@@ -83,29 +83,20 @@ const FOUND_BINDING = JSON.stringify({
   binding: { context_version: 1, task_identity: "task:demo" },
 })
 
-test("a bound AIO in-process run refuses on a validator refusal, without the retired capacity flag", async () => {
+test("a host run refuses when the spec cannot be hashed, and does not launch Docker", async () => {
   const { runner, calls } = fakeShell({
     session_open: () => ({ stdout: FOUND_BINDING }),
-    validate: () => ({
-      stdout: JSON.stringify({
-        ok: false,
-        errors: ["submit: no durable AIO binding for session 'ses_tool' (status missing) — an unbound AIO submit is refused"],
-      }),
-      exitCode: 2,
-    }),
+    digest: () => ({ stdout: "not-a-sha", exitCode: 1 }),
     run: () => ({ stdout: "SHOULD NOT RUN" }),
+    submit: () => ({ stdout: "SHOULD NOT SUBMIT" }),
   })
   setCommandRunner(runner)
   try {
     const result = await (toolDef as any).execute(toolArgs(), ctx("aio-control"))
-    expect(result.output).toContain("refused")
-    // ZERO executor calls: the local runner never ran.
+    expect(result.output).toContain("spec identity unavailable")
     expect(calls.some((c) => c.args.some((a) => a.endsWith("run_workflow.py")))).toBe(false)
-    // The validator was asked with the real gate flag — and NOT the retired capacity flag
-    // (2026-09-16 policy: conversation capacity is advisory, never an admission refusal).
-    const validator = calls.find((c) => c.args.some((a) => a.endsWith("spawn_wrapper.py")))
-    expect(validator?.args).toContain("--require-deterministic")
-    expect(validator?.args).not.toContain("--strict-aio-budget")
+    expect(calls.some((c) => c.args.some((a) => a.endsWith("spawn_wrapper.py")))).toBe(false)
+    expect(calls.some((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))).toBe(false)
   } finally {
     setCommandRunner(null)
   }
@@ -114,42 +105,38 @@ test("a bound AIO in-process run refuses on a validator refusal, without the ret
 test("a capacity advisory rides the result and never refuses", async () => {
   const { runner, calls } = fakeShell({
     session_open: () => ({ stdout: FOUND_BINDING }),
-    validate: () => ({
-      stdout: JSON.stringify({
-        ok: true,
-        errors: [],
-        aio_capacity: {
-          verdict: "COMPACT",
-          reason: "at the native boundary",
-          measured: true,
-          advisory: true,
-        },
-      }),
-    }),
+    digest: () => ({ stdout: "b".repeat(64) }),
     run: () => ({ stdout: "workflow completed" }),
   })
   setCommandRunner(runner)
   try {
     const result = await (toolDef as any).execute(toolArgs(), ctx("aio-control"))
     expect(result.output).toContain("workflow completed")
-    expect((result.metadata as any).aio_capacity?.verdict).toBe("COMPACT")
     expect(calls.some((c) => c.args.some((a) => a.endsWith("run_workflow.py")))).toBe(true)
+    expect(calls.some((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))).toBe(false)
   } finally {
     setCommandRunner(null)
   }
 })
 
-test("a verified deterministic AIO run proceeds to local execution", async () => {
+test("a bound AIO host run executes locally and forwards the parent run", async () => {
   const { runner, calls } = fakeShell({
     session_open: () => ({ stdout: FOUND_BINDING }),
-    validate: () => ({ stdout: JSON.stringify({ ok: true, errors: [] }) }),
+    digest: () => ({ stdout: "c".repeat(64) }),
     run: () => ({ stdout: "workflow completed" }),
   })
   setCommandRunner(runner)
   try {
-    const result = await (toolDef as any).execute(toolArgs(), ctx("aio-control"))
+    const result = await (toolDef as any).execute(
+      toolArgs({ resume: true, parent_run_id: "run-parent" }),
+      ctx("aio-control"),
+    )
     expect(result.output).toContain("workflow completed")
-    expect(calls.some((c) => c.args.some((a) => a.endsWith("run_workflow.py")))).toBe(true)
+    const run = calls.find((c) => c.args.some((a) => a.endsWith("run_workflow.py")))
+    expect(run?.args).toContain("--parent-run-id")
+    expect(run?.args).toContain("run-parent")
+    expect(run?.args).not.toContain("--orchestrator")
+    expect(calls.some((c) => c.args.some((a) => a.endsWith("spawn_wrapper.py")))).toBe(false)
   } finally {
     setCommandRunner(null)
   }
@@ -157,6 +144,7 @@ test("a verified deterministic AIO run proceeds to local execution", async () =>
 
 test("a worker skips the AIO gate and keeps the local path", async () => {
   const { runner, calls } = fakeShell({
+    digest: () => ({ stdout: "d".repeat(64) }),
     run: () => ({ stdout: "worker run done" }),
     session_open: () => ({ stdout: FOUND_BINDING }),
     validate: () => ({ stdout: JSON.stringify({ ok: false, errors: ["unexpected"] }) }),

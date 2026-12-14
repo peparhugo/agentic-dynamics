@@ -156,7 +156,7 @@ gate.
    separately enabled classes — enumerate them).
 8. **Durable submissions only.** A containerized workflow run is SUBMITTED through the fleet
    path (`scripts/fleet/fleet_manager.py submit` — the same route the `run_workflow` tool
-   takes with `orchestrator: true`), carrying the spec's sha256, the continuation identity
+   takes with `orchestrator: false`, the host default), carrying the spec's sha256, the continuation identity
    (`--resume` / `--parent-run-id`), and the admission settings (`--admission-required` /
    campaign caps). Never `docker compose run` by hand: a manual launch drops every one of
    those fields (the first-launch "gate disarmed" defect). A submit yields a job identity
