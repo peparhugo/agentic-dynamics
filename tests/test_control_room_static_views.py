@@ -132,7 +132,7 @@ def test_non_home_boards_start_hidden_so_one_board_shows_at_rest():
         match = re.search(rf'<section id="board-{board}"[^>]*>', index)
         assert match, f"{board}: board section missing"
         hidden = "hidden" in match.group(0)
-        if board == "fleet":
+        if board == "operations":
             assert not hidden, "the home board must be visible at rest"
         else:
             assert hidden, f"{board} must start hidden (exactly one board at rest)"

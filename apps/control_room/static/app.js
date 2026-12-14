@@ -3357,7 +3357,7 @@
     const content = $("#operations-content")
     const source = data.source || {}
     const active = Array.isArray(data.active_runs) ? data.active_runs : []
-    const attention = data.attention || []
+    const attention = Array.isArray(data.decisions) ? data.decisions : (data.attention || [])
     const degraded = data.degraded || []
     const lag = data.projection_lag || {}
     const summaryData = data.summary || {}
@@ -3376,6 +3376,7 @@
       ["Repo head", (source.repo_head_sha || "—").slice(0, 9)],
       ["Active runs", namedReadModelValue(summaryData.active_runs)],
       ["Decisions owed", namedReadModelValue(summaryData.decisions_owed)],
+      ["Failed runs", namedReadModelValue(summaryData.failed_run_count)],
       ["Promotable runs", namedReadModelValue(summaryData.promotable_runs)],
       ["Unhealthy workers", workerHealthValue(data.worker_health)],
     ]
@@ -3401,7 +3402,7 @@
     }
 
     const attentionBlock = element("section", "surface-block")
-    attentionBlock.appendChild(element("h3", "", "Attention"))
+    attentionBlock.appendChild(element("h3", "", "Decisions"))
     const dbDegraded = degraded.some((entry) => entry.surface === "control_db")
     if (dbDegraded) {
       attentionBlock.appendChild(
@@ -3412,15 +3413,13 @@
     } else {
       attentionBlock.appendChild(
         dataTable(
-          "Attention (decisions owed)",
-          ["Kind", "Run", "Spec", "Gate", "Candidate", "Purpose"],
+          "Decisions owed",
+          ["Action", "Run", "Spec", "Candidate"],
           attention.map((entry) => [
-            entry.kind,
+            entry.action || entry.kind,
             entry.run_id,
             entry.spec_name,
-            entry.gate_id || "(run)",
-            entry.candidate_sha ? String(entry.candidate_sha).slice(0, 12) : "—",
-            entry.purpose || entry.reason || "—",
+            entry.candidate || (entry.candidate_sha ? String(entry.candidate_sha).slice(0, 12) : "no candidate"),
           ]),
           { runIds: attention.map((entry) => entry.run_id) },
         ),

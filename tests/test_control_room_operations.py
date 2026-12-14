@@ -88,7 +88,7 @@ def test_attention_is_a_projection_of_the_packet(tmp_path):
     approval_ids = {
         (row["run_id"], row["gate_id"], row["candidate_sha"])
         for row in snapshot["attention"]
-        if row["kind"] == "approval"
+        if row["kind"] == "approve"
     }
     packet_ids = {
         (row["run_id"], row["gate_id"], row["candidate_sha"])
@@ -97,13 +97,11 @@ def test_attention_is_a_projection_of_the_packet(tmp_path):
     assert approval_ids == packet_ids
     assert any(row["run_id"] == awaiting_id for row in snapshot["attention"])
 
-    # the failed run reaches attention with the packet's identifiers.
-    failed_ids = {
-        (row["run_id"], row["spec_name"])
-        for row in snapshot["attention"]
-        if row["kind"] == "failed"
-    }
-    assert (failed_id, "flow") in failed_ids
+    # a failed run is a count, not a decision. The sample must not become work owed.
+    assert all(row.get("kind") != "failed" for row in snapshot["attention"])
+    assert snapshot["summary"]["failed_run_count"]["value"] == 1
+    assert snapshot["summary"]["decisions_owed"]["value"] == len(snapshot["decisions"])
+    assert failed_id not in {row["run_id"] for row in snapshot["decisions"]}
 
     # The packet's identifiers and lifecycle values flow through; Operations adds its own
     # server-owned display facets and may order attention rows first for triage.
@@ -115,6 +113,28 @@ def test_attention_is_a_projection_of_the_packet(tmp_path):
     assert snapshot["summary"]["promotable_runs"]["value"] == len(packet["promotable_runs"])
     assert [screen["state"] for screen in snapshot["state_screens"]] == list(RUN_STATE_ORDER)
     assert snapshot["projection_lag"] == packet["projection_lag"]
+
+
+def test_unbound_promotable_is_a_cancel_with_no_candidate(tmp_path):
+    """The live defect, as the room must show it: listed, not a promote, words not a blank."""
+    with _db(tmp_path) as db:
+        run = db.create_run(
+            spec_name="flow",
+            model="m",
+            state=RunState.RUNNING,
+            reason="start",
+            candidate_sha="",
+        )
+        db.transition_run(run.run_id, RunState.VERIFYING, reason="verify")
+        db.transition_run(run.run_id, RunState.PROMOTABLE, reason="done")
+        snapshot = operational_snapshot(db, repo_head_sha="c" * 40, heartbeats={}, now=_NOW)
+
+    rows = [row for row in snapshot["decisions"] if row["run_id"] == run.run_id]
+    assert len(rows) == 1
+    assert rows[0]["action"] == "cancel"
+    assert rows[0]["candidate"] == "no candidate"
+    assert rows[0]["spec_name"] == "flow"
+    assert snapshot["summary"]["decisions_owed"]["value"] == 1
 
 
 def test_absent_data_stays_absent_and_degraded_is_named(tmp_path):
@@ -362,7 +382,7 @@ def test_operator_loop_blocked_to_durable_receipt(tmp_path):
         assert any(
             row["run_id"] == run_id and row["gate_id"] == "gate-d5"
             for row in snapshot_before["attention"]
-            if row["kind"] == "approval"
+            if row["kind"] == "approve"
         )
         # 3) evidence: the gate is on record; no approval yet; no fabricated attempts.
         assert [gate["gate_id"] for gate in detail_before["gates"]] == ["gate-d5"]
