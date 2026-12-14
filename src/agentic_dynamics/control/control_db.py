@@ -1879,6 +1879,21 @@ class ControlDB:
             params.append(int(limit))
         return [_run_from_row(row) for row in self._conn.execute(sql, params).fetchall()]
 
+    def count_runs(self, *, state: RunState | str | None = None) -> int:
+        """How many runs match, without loading the rows.
+
+        The packet's failed sample is capped. The count is not. A consumer that treats
+        ``len(failed_runs)`` as the total is reading the sample.
+        """
+        if state is None:
+            row = self._conn.execute("SELECT COUNT(*) FROM runs").fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE state = ?",
+                (_coerce_run_state(state).value,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
+
     # ── run_heartbeats (control_db_evidence e2) ──────────────────────────────────────────
 
     def record_run_heartbeat(

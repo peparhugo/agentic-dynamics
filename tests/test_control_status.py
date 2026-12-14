@@ -50,10 +50,13 @@ from agentic_dynamics.control.control_status import (
     CONTROL_STATUS_SCHEMA,
     DEFAULT_FAILED_LIMIT,
     DEGRADED_KEY,
+    IN_FLIGHT_RUN_STATES,
+    LANDED_RUN_STATES,
     SCHEMA_ID,
     SafeAction,
     awaiting_approval_entries,
     build_packet,
+    candidate_is_bound,
     derive_safe_actions,
     format_packet,
     packet_json,
@@ -179,6 +182,7 @@ def test_empty_database_renders_a_valid_packet(db) -> None:
         "safe_actions",
     ):
         assert packet[block] == [], f"{block} must be present and empty on a quiet system"
+    assert packet["failed_run_count"] == 0
 
 
 def test_populated_packet_is_valid_against_the_json_schema(db) -> None:
@@ -223,6 +227,8 @@ def test_populated_packet_is_valid_against_the_json_schema(db) -> None:
         (lambda p: p.pop("safe_actions"), "missing required key: safe_actions"),
         (lambda p: p.update(control_epoch=-1), "control_epoch"),
         (lambda p: p.update(control_epoch=True), "control_epoch"),
+        (lambda p: p.pop("failed_run_count"), "missing required key: failed_run_count"),
+        (lambda p: p.update(failed_run_count=True), "failed_run_count"),
         (lambda p: p.update(unexpected="x"), "unknown key: unexpected"),
         (
             lambda p: p["safe_actions"].append({"action": "delete", "run_id": "r", "gate_id": ""}),
@@ -395,18 +401,105 @@ def test_no_actionable_runs_yields_no_actions(db) -> None:
     assert len(packet["failed_runs"]) == 1
 
 
-def test_merged_run_is_active_but_not_cancellable(db) -> None:
-    """A merged run stays visible as active, yet is never offered for cancellation.
+def test_merged_run_is_not_in_flight(db) -> None:
+    """A merged run has already landed. It is not active, and it is not a decision.
 
-    Cancelling work that is already on main is a lie: the commits exist. The database encodes
-    that (``CANCELLED`` is unreachable from ``MERGED``); this asserts the packet reads the same
-    graph rather than restating the rule and drifting from it.
+    Cancelling work that is already on main is a lie, and listing it as active is the same
+    lie in the other direction: the commits exist, and nothing in production walks
+    ``merged`` to ``published``. The row stays in the database. It leaves the in-flight list.
     """
     run = seed_run(db, state=RunState.MERGED)
     packet = build(db)
 
+    assert packet["active_runs"] == []
+    assert packet["safe_actions"] == []
+    assert db.get_run(run.run_id).state is RunState.MERGED
+
+
+def test_projecting_run_is_not_in_flight(db) -> None:
+    """``projecting`` is also already on main. It does not belong in the active list."""
+    run = seed_run(db, state=RunState.PROJECTING)
+    packet = build(db)
+
+    assert packet["active_runs"] == []
+    assert packet["safe_actions"] == []
+    assert db.get_run(run.run_id).state is RunState.PROJECTING
+
+
+def test_unbound_promotable_run_is_listed_but_not_offered_for_promote(db) -> None:
+    """An empty candidate is a promotable row and not a promote.
+
+    The live defect: the state graph says promotable may move to promoting, so the packet
+    used to offer promote with ``candidate_sha=""``. The command cannot bind that tree.
+    The row stays visible. The honest action is cancel.
+    """
+    run = seed_run(db, state=RunState.PROMOTABLE, candidate_sha="")
+    packet = build(db)
+
+    assert [r["run_id"] for r in packet["promotable_runs"]] == [run.run_id]
     assert [r["run_id"] for r in packet["active_runs"]] == [run.run_id]
-    assert [a for a in packet["safe_actions"] if a["action"] == "cancel"] == []
+    assert [a for a in packet["safe_actions"] if a["action"] == "promote"] == []
+    assert {
+        "action": "cancel",
+        "run_id": run.run_id,
+        "gate_id": "",
+        "candidate_sha": "",
+    } in packet["safe_actions"]
+
+
+def test_placeholder_and_short_shas_are_not_promote_offers(db) -> None:
+    """The same refusal the approve command already makes: not a tree, not an offer."""
+    for i, sha in enumerate(("deadbeef", "uncommitted", "abc", "zzzzzzz", "   ")):
+        seed_run(
+            db,
+            state=RunState.PROMOTABLE,
+            candidate_sha=sha,
+            run_id=f"run-unbound-{i}",
+        )
+    packet = build(db)
+    assert [a for a in packet["safe_actions"] if a["action"] == "promote"] == []
+    assert len([a for a in packet["safe_actions"] if a["action"] == "cancel"]) == 5
+
+
+def test_a_short_real_sha_is_still_a_promote_offer(db) -> None:
+    """Abbreviated shas that already exist on landed rows are real trees, not empty."""
+    run = seed_run(db, state=RunState.PROMOTABLE, candidate_sha="e70054b33")
+    packet = build(db)
+    assert {
+        "action": "promote",
+        "run_id": run.run_id,
+        "gate_id": "",
+        "candidate_sha": "e70054b33",
+    } in packet["safe_actions"]
+
+
+def test_twenty_five_unbound_promotable_runs_offer_no_promote(db) -> None:
+    """The live packet's shape: 25 promotable rows, every sha empty, zero promote offers.
+
+    This is the defect the controller was looking at. The rows remain cancellable. None
+    of them is a merge.
+    """
+    for i in range(25):
+        seed_run(
+            db,
+            state=RunState.PROMOTABLE,
+            candidate_sha="",
+            run_id=f"run-empty-{i:02d}",
+        )
+    packet = build(db)
+    assert len(packet["promotable_runs"]) == 25
+    assert len(packet["active_runs"]) == 25
+    assert [a for a in packet["safe_actions"] if a["action"] == "promote"] == []
+    assert len([a for a in packet["safe_actions"] if a["action"] == "cancel"]) == 25
+
+
+def test_candidate_is_bound_rejects_the_placeholders_approve_refuses() -> None:
+    assert candidate_is_bound("a" * 40)
+    assert candidate_is_bound("E70054B33")
+    assert not candidate_is_bound("")
+    assert not candidate_is_bound("deadbeef")
+    assert not candidate_is_bound("uncommitted")
+    assert not candidate_is_bound("abc123")
 
 
 def test_running_run_is_cancellable(db) -> None:
@@ -699,6 +792,7 @@ def test_packet_json_key_order_is_fixed(db) -> None:
         "awaiting_approvals",
         "promotable_runs",
         "failed_runs",
+        "failed_run_count",
         "unhealthy_workers",
         "projection_lag",
         "safe_actions",
@@ -755,20 +849,26 @@ def test_a_stale_projections_recorded_zero_lag_is_not_carried_as_zero(db) -> Non
 
     old = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
     db.record_watermark(
-        "registry", last_event_id="5-0", source_head_event_id="5-0", lag_events=0,
+        "registry",
+        last_event_id="5-0",
+        source_head_event_id="5-0",
+        lag_events=0,
         last_success_at=old,
     )
     db.record_watermark(
-        "chroma", last_event_id="2-0", source_head_event_id="5-0", lag_events=3,
+        "chroma",
+        last_event_id="2-0",
+        source_head_event_id="5-0",
+        lag_events=3,
         last_success_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     )
     packet = build(db)
-    assert packet["projection_lag"]["registry"] is None, \
+    assert packet["projection_lag"]["registry"] is None, (
         "a stale recorded 0 must not render as caught-up"
+    )
     assert packet["projection_lag"]["chroma"] == 3, "a live lagging projection keeps its number"
     assert any(
-        n["surface"] == "projection_lag" and "registry" in n["reason"]
-        for n in packet[DEGRADED_KEY]
+        n["surface"] == "projection_lag" and "registry" in n["reason"] for n in packet[DEGRADED_KEY]
     )
 
 
@@ -830,9 +930,7 @@ def test_unobserved_workers_are_degraded_not_silently_empty(db) -> None:
 
 def test_observed_and_healthy_workers_produce_no_note(db) -> None:
     """The negative half: an observed, healthy fleet is quiet in ``degraded``."""
-    packet = build(
-        db, heartbeats={"worker:story:w": {"last_seen": "999999.0"}}, now=1_000_000.0
-    )
+    packet = build(db, heartbeats={"worker:story:w": {"last_seen": "999999.0"}}, now=1_000_000.0)
     assert packet["unhealthy_workers"] == []
     assert [n for n in packet[DEGRADED_KEY] if n["surface"] == "unhealthy_workers"] == []
 
@@ -864,6 +962,17 @@ def test_failed_runs_are_capped_and_the_truncation_is_reported(db) -> None:
     assert any(
         n["surface"] == "failed_runs" and "truncated" in n["reason"] for n in packet[DEGRADED_KEY]
     )
+
+
+def test_failed_run_count_is_the_total_when_the_sample_is_truncated(db) -> None:
+    """The sample is not the decision set. The count is the total, and the glance says so."""
+    for i in range(5):
+        seed_run(db, state=RunState.FAILED, candidate_sha=f"{i:040d}")
+    packet = build(db, failed_limit=2)
+    assert packet["failed_run_count"] == 5
+    assert len(packet["failed_runs"]) == 2
+    rendered = format_packet(packet)
+    assert "failed 5 (showing 2)" in rendered
 
 
 def test_failed_runs_under_the_limit_are_not_reported_as_truncated(db) -> None:
@@ -905,6 +1014,16 @@ def test_active_run_states_is_exactly_the_non_terminal_vocabulary() -> None:
     assert frozenset(RunState) - TERMINAL_RUN_STATES == ACTIVE_RUN_STATES
     assert not ACTIVE_RUN_STATES & TERMINAL_RUN_STATES
     assert len(ACTIVE_RUN_STATES) == 8  # twelve states, four terminal
+
+
+def test_in_flight_excludes_landed_states() -> None:
+    """Landed states stay in the state machine and leave the packet's active list."""
+    assert RunState.MERGED in LANDED_RUN_STATES
+    assert RunState.PROJECTING in LANDED_RUN_STATES
+    assert RunState.MERGED not in IN_FLIGHT_RUN_STATES
+    assert RunState.PROJECTING not in IN_FLIGHT_RUN_STATES
+    assert RunState.PROMOTING in IN_FLIGHT_RUN_STATES
+    assert RunState.PROMOTABLE in IN_FLIGHT_RUN_STATES
 
 
 def test_run_ref_carries_the_identifiers_an_actor_needs(db) -> None:
@@ -951,9 +1070,18 @@ def test_cli_emits_a_valid_packet(tmp_path: Path) -> None:
         seed_run(writer, state=RunState.PROMOTABLE)
 
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "control_status.py"), "--json",
-         "--db", str(path), "--no-workers"],
-        capture_output=True, text=True, cwd=str(ROOT), timeout=120,
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "control_status.py"),
+            "--json",
+            "--db",
+            str(path),
+            "--no-workers",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stderr
     packet = json.loads(proc.stdout)
@@ -972,8 +1100,15 @@ def test_cli_is_deterministic_across_invocations(tmp_path: Path) -> None:
     with ControlDB.open(path) as writer:
         seed_run(writer, state=RunState.AWAITING_APPROVAL)
 
-    cmd = [sys.executable, str(ROOT / "scripts" / "control_status.py"), "--json",
-           "--db", str(path), "--no-workers", "--compact"]
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "control_status.py"),
+        "--json",
+        "--db",
+        str(path),
+        "--no-workers",
+        "--compact",
+    ]
     first = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=120)
     second = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT), timeout=120)
     assert first.returncode == 0 and second.returncode == 0
@@ -989,9 +1124,18 @@ def test_cli_distinguishes_a_missing_control_db_from_an_empty_one(tmp_path: Path
     report an idle, healthy control plane that does not exist.
     """
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "control_status.py"), "--json",
-         "--db", str(tmp_path / "absent.db"), "--no-workers"],
-        capture_output=True, text=True, cwd=str(ROOT), timeout=120,
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "control_status.py"),
+            "--json",
+            "--db",
+            str(tmp_path / "absent.db"),
+            "--no-workers",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        timeout=120,
     )
     assert proc.returncode == 3
     envelope = json.loads(proc.stdout)
@@ -1007,9 +1151,17 @@ def test_cli_human_output_is_not_json(tmp_path: Path) -> None:
         seed_run(writer, state=RunState.RUNNING)
 
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "control_status.py"),
-         "--db", str(path), "--no-workers"],
-        capture_output=True, text=True, cwd=str(ROOT), timeout=120,
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "control_status.py"),
+            "--db",
+            str(path),
+            "--no-workers",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        timeout=120,
     )
     assert proc.returncode == 0
     assert proc.stdout.startswith("control-status/v1")
@@ -1049,9 +1201,19 @@ def test_packet_read_counter_appends_one_line_per_read(tmp_path: Path) -> None:
     env = {**os.environ, "FINOPS_PACKET_READS_PATH": str(counter)}
     for _ in range(2):
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "control_status.py"),
-             "--db", str(tmp_path / "control.db"), "--no-workers", "--json"],
-            capture_output=True, text=True, cwd=str(ROOT), timeout=120, env=env,
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "control_status.py"),
+                "--db",
+                str(tmp_path / "control.db"),
+                "--no-workers",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+            timeout=120,
+            env=env,
         )
         assert proc.returncode == 0
     lines = counter.read_text(encoding="utf-8").strip().splitlines()
@@ -1072,9 +1234,20 @@ def test_packet_read_counter_honors_no_counter(tmp_path: Path) -> None:
     counter = tmp_path / "packet_reads.jsonl"
     env = {**os.environ, "FINOPS_PACKET_READS_PATH": str(counter)}
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "control_status.py"),
-         "--db", str(tmp_path / "control.db"), "--no-workers", "--json", "--no-counter"],
-        capture_output=True, text=True, cwd=str(ROOT), timeout=120, env=env,
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "control_status.py"),
+            "--db",
+            str(tmp_path / "control.db"),
+            "--no-workers",
+            "--json",
+            "--no-counter",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        timeout=120,
+        env=env,
     )
     assert proc.returncode == 0
     assert not counter.exists(), "--no-counter must not write the counter file"
