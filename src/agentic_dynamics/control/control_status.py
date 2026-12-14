@@ -27,7 +27,10 @@ own state plus :data:`~agentic_dynamics.control.control_db.ALLOWED_TRANSITIONS` 
 transition graph the database *enforces*. A second, hand-written list of "things you may do"
 would be a place for the two to drift, and the drift would be invisible until an actor proposed
 an action the database then refused. Deriving from the exported graph makes that impossible by
-construction: if the packet offers ``cancel``, the database accepts ``cancel``.
+construction: if the packet offers ``cancel``, the database accepts ``cancel``. The graph is
+necessary, not sufficient, for ``promote``: a promotable row whose ``candidate_sha`` is not a
+bound tree is not offered. The database would accept the state transition; the promote command
+cannot bind a tree, and offering the act is how an actor merges the wrong worktree.
 
 **2. The packet is a pure function of its inputs.** ``build_packet`` reads the database and the
 values it is *given* (the repo head sha, the worker heartbeats, the clock). It never shells out,
@@ -64,6 +67,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -116,8 +120,11 @@ class SafeAction(str, Enum):
         checkpoint. The run is in :attr:`~RunState.AWAITING_APPROVAL`; the approval binds an
         operator to a ``gate_id`` **and** a ``candidate_sha``.
     ``PROMOTE``
-        Run the permanence gate (``scripts/promote.py``) against a run whose gates have passed.
-        The run is in :attr:`~RunState.PROMOTABLE`.
+        Run the permanence gate (``scripts/promote.py``) against a run whose gates have passed
+        and whose ``candidate_sha`` names a real tree. The run is in
+        :attr:`~RunState.PROMOTABLE`. An empty or placeholder sha is not an offer: the state
+        may still move to ``promoting``, but there is no tree to bind, so the honest action is
+        ``cancel``.
     ``CANCEL``
         Transition a still-cancellable run to :attr:`~RunState.CANCELLED`. Legal only *before*
         the work reaches main — after a merge, cancelling is a lie and the honest terminal labels
@@ -148,6 +155,37 @@ _ACTION_ORDER: dict[str, int] = {
 #: would vanish from the packet — invisible work being the exact failure this whole wave exists
 #: to delete.
 ACTIVE_RUN_STATES: frozenset[RunState] = frozenset(RunState) - TERMINAL_RUN_STATES
+
+#: States that have already landed on main.
+#:
+#: They are non-terminal in the graph (``merged`` may still move to ``projecting``,
+#: ``projecting`` to ``published``) but nothing in production walks those edges, so listing
+#: them in ``active_runs`` makes finished work look in flight forever. The packet's active
+#: list is the in-flight list. The rows stay in the database; they are just not a decision.
+LANDED_RUN_STATES: frozenset[RunState] = frozenset({RunState.MERGED, RunState.PROJECTING})
+
+#: What ``active_runs`` actually carries: non-terminal, and not already on main.
+IN_FLIGHT_RUN_STATES: frozenset[RunState] = ACTIVE_RUN_STATES - LANDED_RUN_STATES
+
+#: Git object names the promote and approve commands will bind. Matches
+#: ``scripts/approve_workflow.py``: shorter than 7 is not a sha, and ``deadbeef`` is the
+#: placeholder that command already refuses. Empty is the live defect — a promotable row
+#: whose worktree head never resolved.
+_PLACEHOLDER_SHAS = frozenset({"", "deadbeef", "uncommitted"})
+_BOUND_SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def candidate_is_bound(sha: str) -> bool:
+    """True when ``sha`` is a git object name a permanence command can bind.
+
+    A state transition does not need a tree. A promote does. Empty, whitespace, a known
+    placeholder, and anything that is not 7–64 hex characters are not bound.
+    """
+    text = (sha or "").strip().lower()
+    if not text or text in _PLACEHOLDER_SHAS:
+        return False
+    return _BOUND_SHA.fullmatch(text) is not None
+
 
 #: How many ``failed`` runs the packet carries by default (newest first).
 #:
@@ -238,6 +276,7 @@ CONTROL_STATUS_SCHEMA: dict[str, Any] = {
         "awaiting_approvals",
         "promotable_runs",
         "failed_runs",
+        "failed_run_count",
         "unhealthy_workers",
         "projection_lag",
         "safe_actions",
@@ -271,6 +310,8 @@ CONTROL_STATUS_SCHEMA: dict[str, Any] = {
         },
         "promotable_runs": {"type": "array", "items": _RUN_REF_SCHEMA},
         "failed_runs": {"type": "array", "items": _RUN_REF_SCHEMA},
+        # The untruncated total. ``failed_runs`` is a capped sample, never the decision set.
+        "failed_run_count": {"type": "integer", "minimum": 0},
         "unhealthy_workers": {
             "type": "array",
             "items": {
@@ -502,9 +543,11 @@ def derive_safe_actions(
         invariant worth stating out loud: every ``approve`` action names a decision that appears
         in ``awaiting_approvals``, and vice versa. Guarded by a test.
     ``promote``
-        One per run in :attr:`RunState.PROMOTABLE`, gated on ``PROMOTING`` being a legal successor
-        — read from the graph rather than assumed, so a future change to the lifecycle that
-        removes the edge silently removes the offer too.
+        One per run in :attr:`RunState.PROMOTABLE` whose ``candidate_sha`` is a bound tree, and
+        only if ``PROMOTING`` is a legal successor — read from the graph rather than assumed, so
+        a future change to the lifecycle that removes the edge silently removes the offer too.
+        An unbound promotable row stays in ``promotable_runs`` and keeps ``cancel``. It does not
+        get ``promote``.
     ``cancel``
         One per active run for which ``CANCELLED`` is a legal successor. That is the pre-merge
         states only; the graph already encodes "you cannot cancel what is on main", so this
@@ -527,9 +570,12 @@ def derive_safe_actions(
             }
         )
 
-    # promote — a promotable run, if the lifecycle still allows promoting one.
+    # promote — a promotable run with a tree the command can bind, if the lifecycle still
+    # allows promoting one. An empty sha is a legal state and not a legal act.
     if RunState.PROMOTING in ALLOWED_TRANSITIONS[RunState.PROMOTABLE]:
         for run in runs_by_state.get(RunState.PROMOTABLE, ()):  # noqa: B007 (explicit is clearer)
+            if not candidate_is_bound(run.candidate_sha):
+                continue
             actions.append(
                 {
                     "action": SafeAction.PROMOTE.value,
@@ -763,10 +809,12 @@ def build_packet(
     notes: list[dict[str, str]] = [dict(n) for n in degraded]
 
     # ── runs, grouped once and reused ────────────────────────────────────────────────────
-    # One query for every non-terminal run, then grouped in memory. Not one query per state:
+    # One query for every in-flight run, then grouped in memory. Not one query per state:
     # a single `runs(states=...)` call gives a single consistent read, whereas eight separate
     # queries could interleave with the orchestrator's writes and render a run twice (or never).
-    active = db.runs(states=sorted(s.value for s in ACTIVE_RUN_STATES))
+    # Landed states (merged, projecting) are omitted: they are already on main, and listing
+    # them here is how a finished run stays "active" forever.
+    active = db.runs(states=sorted(s.value for s in IN_FLIGHT_RUN_STATES))
     runs_by_state: dict[RunState, list[RunRecord]] = {}
     for run in active:
         runs_by_state.setdefault(run.state, []).append(run)
@@ -774,7 +822,8 @@ def build_packet(
     awaiting = awaiting_approval_entries(db, active)
 
     # `failed` is terminal, so it is queried separately and capped: unlike the active set, it
-    # only ever grows.
+    # only ever grows. The count is the total. The array is a sample, not a decision list.
+    failed_run_count = db.count_runs(state=RunState.FAILED)
     failed = db.runs(state=RunState.FAILED, limit=failed_limit + 1)
     if len(failed) > failed_limit:
         failed = failed[:failed_limit]
@@ -833,6 +882,7 @@ def build_packet(
             active_run_ref(db, r) for r in runs_by_state.get(RunState.PROMOTABLE, [])
         ],
         "failed_runs": [run_ref(r) for r in failed],
+        "failed_run_count": failed_run_count,
         "unhealthy_workers": workers,
         "projection_lag": projection_lag,
         "safe_actions": derive_safe_actions(awaiting=awaiting, runs_by_state=runs_by_state),
@@ -886,6 +936,9 @@ def validate_packet(packet: Any) -> list[str]:
     # `bool` is an `int` subclass in Python; excluded explicitly so `True` cannot pass as an epoch.
     if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
         errors.append("control_epoch must be a non-negative integer")
+    failed_count = packet.get("failed_run_count")
+    if not isinstance(failed_count, int) or isinstance(failed_count, bool) or failed_count < 0:
+        errors.append("failed_run_count must be a non-negative integer")
 
     run_states = {s.value for s in RunState}
     for block in ("active_runs", "promotable_runs", "failed_runs"):
@@ -1020,13 +1073,22 @@ def format_packet(packet: Mapping[str, Any]) -> str:
     packet reads ``--json``; this exists so a human running the command in a terminal is not made
     to parse JSON by eye. The counts and the action list are what an operator actually scans for.
     """
+    failed_count = packet.get("failed_run_count")
+    failed_shown = len(packet.get("failed_runs", []))
+    failed_label = (
+        f"{failed_count} (showing {failed_shown})"
+        if isinstance(failed_count, int)
+        and not isinstance(failed_count, bool)
+        and failed_count != failed_shown
+        else str(failed_count if failed_count is not None else failed_shown)
+    )
     lines: list[str] = [
         f"{packet.get('schema', '?')}  epoch {packet.get('control_epoch', '?')}  "
         f"head {(packet.get('repo_head_sha') or '(unknown)')[:12]}",
         f"  active {len(packet.get('active_runs', []))}"
         f" · awaiting {len(packet.get('awaiting_approvals', []))}"
         f" · promotable {len(packet.get('promotable_runs', []))}"
-        f" · failed {len(packet.get('failed_runs', []))}"
+        f" · failed {failed_label}"
         f" · unhealthy workers {len(packet.get('unhealthy_workers', []))}",
     ]
 
@@ -1061,6 +1123,8 @@ def format_packet(packet: Mapping[str, Any]) -> str:
 
 __all__ = [
     "ACTIVE_RUN_STATES",
+    "IN_FLIGHT_RUN_STATES",
+    "LANDED_RUN_STATES",
     "CONTROL_STATUS_SCHEMA",
     "DEFAULT_FAILED_LIMIT",
     "DEGRADED_KEY",
@@ -1070,6 +1134,7 @@ __all__ = [
     "SafeAction",
     "active_run_ref",
     "awaiting_approval_entries",
+    "candidate_is_bound",
     "build_packet",
     "derive_safe_actions",
     "format_packet",
