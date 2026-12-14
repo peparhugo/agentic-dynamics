@@ -181,67 +181,20 @@ function fleetSubmit(overrides: Record<string, unknown> = {}) {
   })
 }
 
-test("the durable AIO submit carries the identity flags and no --project", async () => {
+test("orchestrator=true is refused and does not submit to Docker", async () => {
   const { runner, calls } = fakeShell({
     session_open: () => ({ stdout: FOUND_BINDING }),
     digest: () => ({ stdout: "b".repeat(64) }),
     submit: () => ({ stdout: fleetSubmit() }),
+    run: () => ({ stdout: "SHOULD NOT RUN" }),
   })
   setCommandRunner(runner)
   try {
     const result = await (toolDef as any).execute(toolArgs({ orchestrator: true }), ctx("aio-control"))
-    const submit = calls.find((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))
-    expect(submit).toBeDefined()
-    expect(submit!.args).toContain("--aio-session-id")
-    expect(submit!.args).toContain("ses_tool")
-    expect(submit!.args).toContain("--binding-id")
-    expect(submit!.args).toContain(BINDING_ID)
-    expect(submit!.args).not.toContain("--project")
-    // The LOGICAL TASK identity scopes the retry-safe key (reviewer finding, 2026-09-16).
-    expect(submit!.args).toContain("--task-identity")
-    expect(submit!.args).toContain("task:demo")
-    // The binding's context version rides for the recording write's own guard.
-    expect(submit!.args).toContain("--binding-context-version")
-    expect(submit!.args).toContain("--workdir")
-    // The structured result is the requested interface.
-    expect(submit!.args).toContain("--json")
-    // The ordinary path is RETRY-SAFE by default: the fleet derives and retains the request
-    // identity before sending — the AIO does not have to remember anything.
-    expect(submit!.args).toContain("--retry-safe")
-    expect(submit!.args).not.toContain("--request-key")
-    expect((result.metadata as any).reconciled).toBe(false)
-    expect((result.metadata as any).retry_safe).toBe(true)
-    expect((result.metadata as any).job_id).toBe("abc123")
-    expect((result.metadata as any).status).toBe("launching")
-    // The task-state recording is clean (the submission was recorded into the binding).
-    expect((result.metadata as any).task_note).toBe("")
+    expect(result.output).toContain("Docker workflow launch is retired")
+    expect(result.metadata.exit_code).toBe(2)
+    expect(calls.some((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))).toBe(false)
     expect(calls.some((c) => c.args.some((a) => a.endsWith("run_workflow.py")))).toBe(false)
-  } finally {
-    setCommandRunner(null)
-  }
-})
-
-test("an omitted workdir rides through — the fleet prepares the workspace", async () => {
-  const { runner, calls } = fakeShell({
-    session_open: () => ({ stdout: FOUND_BINDING }),
-    digest: () => ({ stdout: "b".repeat(64) }),
-    submit: () => ({
-      stdout: fleetSubmit({
-        workdir: "/tmp/wtroot/wt_spec_1234abcd",
-        prep_note: "workspace prepared: /tmp/wtroot/wt_spec_1234abcd (branch wt_spec_1234abcd, base main)",
-      }),
-    }),
-  })
-  setCommandRunner(runner)
-  try {
-    const result = await (toolDef as any).execute(
-      toolArgs({ orchestrator: true, workdir: undefined }), ctx("aio-control"),
-    )
-    const submit = calls.find((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))
-    expect(submit!.args).not.toContain("--workdir")
-    expect((result.metadata as any).workdir).toBe("/tmp/wtroot/wt_spec_1234abcd")
-    expect((result.metadata as any).prep_note).toContain("workspace prepared")
-    expect(result.output).toContain("workspace prepared")
   } finally {
     setCommandRunner(null)
   }
@@ -259,74 +212,6 @@ test("an in-process run without a workdir refuses before execution", async () =>
     )
     expect(result.output).toContain("explicit workdir")
     expect(calls.some((c) => c.args.some((a) => a.endsWith("run_workflow.py")))).toBe(false)
-  } finally {
-    setCommandRunner(null)
-  }
-})
-
-test("the ordinary path surfaces the fleet-derived request key for retention", async () => {
-  const DERIVED = "auto:" + "c".repeat(32)
-  const { runner, calls } = fakeShell({
-    session_open: () => ({ stdout: FOUND_BINDING }),
-    digest: () => ({ stdout: "b".repeat(64) }),
-    submit: () => ({ stdout: fleetSubmit({ request_key: DERIVED }) }),
-  })
-  setCommandRunner(runner)
-  try {
-    const result = await (toolDef as any).execute(toolArgs({ orchestrator: true }), ctx("aio-control"))
-    const submit = calls.find((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))
-    expect(submit!.args).toContain("--retry-safe")
-    // The effective (derived) key is echoed so a lost-response retry can reuse it verbatim.
-    expect((result.metadata as any).effective_request_key).toBe(DERIVED)
-    expect(result.output).toContain(DERIVED)
-  } finally {
-    setCommandRunner(null)
-  }
-})
-
-test("a caller-stable request key forwards and a reconciled response is marked", async () => {
-  const { runner, calls } = fakeShell({
-    session_open: () => ({ stdout: FOUND_BINDING }),
-    digest: () => ({ stdout: "b".repeat(64) }),
-    submit: () => ({
-      stdout: fleetSubmit({ reconciled: true, status: "launching", request_key: "req-9" }),
-    }),
-  })
-  setCommandRunner(runner)
-  try {
-    const result = await (toolDef as any).execute(
-      toolArgs({ orchestrator: true, request_key: "req-9" }), ctx("aio-control"),
-    )
-    const submit = calls.find((c) => c.args.some((a) => a.endsWith("fleet_manager.py")))
-    expect(submit!.args).toContain("--request-key")
-    expect(submit!.args).toContain("req-9")
-    // An EXPLICIT key wins over the retry-safe default.
-    expect(submit!.args).not.toContain("--retry-safe")
-    // A reconciled retry says so — nothing new was queued and the same identity carries on.
-    expect(result.output).toContain("RECONCILED")
-    expect((result.metadata as any).reconciled).toBe(true)
-    expect((result.metadata as any).request_key).toBe("req-9")
-    expect((result.metadata as any).job_id).toBe("abc123")
-  } finally {
-    setCommandRunner(null)
-  }
-})
-
-test("a task-state recording failure is surfaced, never silent", async () => {
-  // Unit 3: the submit records the pending job into the durable binding; a failure to
-  // record is REPORTED (the job itself is already durable) — never dropped silently.
-  const { runner } = fakeShell({
-    session_open: () => ({ stdout: FOUND_BINDING }),
-    digest: () => ({ stdout: "b".repeat(64) }),
-    submit: () => ({
-      stdout: fleetSubmit({ task_note: "task state not updated (store_missing: no store)" }),
-    }),
-  })
-  setCommandRunner(runner)
-  try {
-    const result = await (toolDef as any).execute(toolArgs({ orchestrator: true }), ctx("aio-control"))
-    expect(result.output).toContain("TASK STATE")
-    expect((result.metadata as any).task_note).toContain("not updated")
   } finally {
     setCommandRunner(null)
   }
