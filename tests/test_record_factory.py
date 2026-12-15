@@ -54,8 +54,9 @@ def test_build_record_reproduces_canonical_identity():
     )
     # entity_id is the canonical sha256(repository_id | source_uri | logical_locator) ...
     assert record.entity_id == compute_entity_id("repo-1", "file://src/a.py#f", "src/a.py")
-    # ... content_hash is the sha256 of the durable artifact ...
+    # ... content_hash is the sha256 of the durable artifact, through the shared helper ...
     assert record.content_hash == hashlib.sha256(rf.record_to_artifact(record)).hexdigest()
+    assert record.content_hash == rf.record_artifact_hash(record)
     # ... and knowledge_id folds entity_id | revision | content_hash | extractor_version.
     assert record.knowledge_id == compute_knowledge_id(
         record.entity_id, "abc1234", record.content_hash, "code/v1"

@@ -279,24 +279,53 @@ def _measured_state(detail: dict[str, Any] | None, ledger: dict[str, Any] | None
     return "test result unknown" if ledger is None else "no test recorded"
 
 
+def command_has_receipt(command: dict[str, Any]) -> bool:
+    """True only for a completed command whose receipt is a non-empty JSON object.
+
+    ``receipt_json='{}'`` is the absence encoded by ``complete_command(receipt=None)``;
+    it must not turn a completed command into evidence of a decision outcome.
+    """
+    if _token(command.get("state")) != "completed":
+        return False
+    raw = command.get("receipt_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        receipt = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(receipt, dict) and bool(receipt)
+
+
+def _approval_records_decision(approval: dict[str, Any], run_sha: str) -> bool:
+    """An approval counts only when it names the current candidate and decision purpose."""
+    if not run_sha or str(approval.get("candidate_sha") or "").strip() != run_sha:
+        return False
+    return str(approval.get("purpose") or "") in {"", "checkpoint"}
+
+
 def _receipt_state(detail: dict[str, Any] | None) -> str:
     """Whether a decision receipt is on record — an awaiting run implies nothing.
 
-    ``recorded`` requires an approval row or a completed command carrying a receipt; a bare
-    intent is ``pending``; a fully readable run with neither is ``missing``; an unreadable
-    detail block is ``unknown``.
+    ``recorded`` requires a matching-candidate approval row or a completed command carrying
+    a non-empty parsed receipt; a bare intent is ``pending``; a fully readable run with neither
+    is ``missing``; an unreadable detail block is ``unknown``.
     """
     if not detail:
         return "unknown"
-    if detail.get("approvals"):
+    run = detail.get("run") if isinstance(detail.get("run"), dict) else {}
+    run_sha = str(run.get("candidate_sha") or "").strip()
+    approvals = detail.get("approvals") or []
+    if any(
+        _approval_records_decision(approval, run_sha)
+        for approval in approvals
+        if isinstance(approval, dict)
+    ):
         return "recorded"
-    for command in detail.get("commands") or []:
-        if (
-            _token(command.get("state")) == "completed"
-            and str(command.get("receipt_json") or "").strip()
-        ):
-            return "recorded"
-    if detail.get("commands"):
+    commands = [command for command in detail.get("commands") or [] if isinstance(command, dict)]
+    if any(command_has_receipt(command) for command in commands):
+        return "recorded"
+    if any(_token(command.get("state")) in {"intent", "accepted"} for command in commands):
         return "pending"
     return "missing"
 

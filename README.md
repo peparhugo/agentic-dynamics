@@ -188,16 +188,20 @@ tools that depend on your local opencode installation and experiment data.
 One entry point — `agentic-dynamics` (a thin dispatcher over the maintained `scripts/`):
 
 ```bash
-agentic-dynamics experiment run task_manager.yaml --model deepseek/deepseek-v4-pro
-agentic-dynamics story run task_manager_api --model deepseek/deepseek-v4-pro --condition clean
-agentic-dynamics workflow run experiments/definitions/<spec>.yaml --goal "…"
-agentic-dynamics queue enqueue --model deepseek/deepseek-v4-flash --missing-only
+agentic-dynamics experiment run task_manager.yaml --model deepseek/deepseek-flash
+agentic-dynamics story run task_manager_api --model deepseek/deepseek-flash --condition clean
+agentic-dynamics workflow run --spec "$SPEC" --goal "$GOAL" --model "$MODEL" --workdir "$WORKTREE"
+agentic-dynamics queue enqueue --model deepseek/deepseek-flash --missing-only
 agentic-dynamics queue worker && agentic-dynamics queue monitor
 agentic-dynamics analyze worktrees                 # → game reports
 agentic-dynamics data build                        # → apps/website/data.js
 agentic-dynamics analyze lab grit                  # → G(s), the formal Grit metric
 agentic-dynamics spec status                       # → regenerated spec index
 ```
+
+Set the workflow parameters explicitly, including an existing git worktree. Host execution
+is not an isolated queue submission. Docker workflow launch is retired. Paid work requires
+admission; check the [workflow instructions](agent_config/skills/run-workflow.md) first.
 
 The full subcommand tree: `agentic-dynamics --help`; the per-script reference: `scripts/CONTEXT.md`.
 The backing scripts can also be run directly (`python scripts/<script>.py …`).

@@ -36,6 +36,21 @@ def ollama_available():
     return _try_connect("localhost", 11434)
 
 
+@pytest.fixture
+def no_retrieval_embeddings(monkeypatch):
+    """Keep synthetic candidate IDs distinct in scope, join and ranking tests.
+
+    Opt in only: tests exercising cosine deduplication still use their own embedder.
+    Otherwise a local Ollama instance can merge near-identical positive controls.
+    """
+    from agentic_dynamics.knowledge import embeddings
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("ollama unavailable in this test")
+
+    monkeypatch.setattr(embeddings, "EmbeddingClient", unavailable)
+
+
 @pytest.fixture(scope="session")
 def chroma_available():
     return _try_connect("localhost", 8000)
@@ -84,6 +99,14 @@ def pytest_addoption(parser):
         "whose baked /app copy matches the repo. Skipped by default; docker is optional "
         "in CI.",
     )
+    parser.addoption(
+        "--run-external",
+        action="store_true",
+        default=False,
+        help="run tests marked external (Ollama/Redis/Neo4j/Chroma/opencode services). "
+        "Skipped by default so a service that happens to be running locally cannot change "
+        "the deterministic suite's result; opt in explicitly when testing integrations.",
+    )
 
 
 def pytest_configure(config):
@@ -114,14 +137,20 @@ def pytest_collection_modifyitems(config, items):
     (rather than at module import) keeps the docker tests visible as *skipped* in a default
     run — a regression in their collection shows as an error, not a silent absence.
     """
-    if config.getoption("--run-docker"):
-        return
-    skip_docker = pytest.mark.skip(
-        reason="docker round-trip opt-in: run with --run-docker (g1_parity_roundtrip F2)"
-    )
-    for item in items:
-        if "docker" in item.keywords:
-            item.add_marker(skip_docker)
+    if not config.getoption("--run-docker"):
+        skip_docker = pytest.mark.skip(
+            reason="docker round-trip opt-in: run with --run-docker (g1_parity_roundtrip F2)"
+        )
+        for item in items:
+            if "docker" in item.keywords:
+                item.add_marker(skip_docker)
+    if not config.getoption("--run-external"):
+        skip_external = pytest.mark.skip(
+            reason="external-service opt-in: run with --run-external"
+        )
+        for item in items:
+            if "external" in item.keywords:
+                item.add_marker(skip_external)
 
 
 @pytest.fixture(autouse=True)

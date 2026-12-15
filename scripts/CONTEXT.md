@@ -56,9 +56,10 @@ maintained: ci_preflight.py
   exception's posture above — never a launch, no `docker run`/`docker compose` argv (the
   broker-only-caller argv scan in `tests/test_launch_broker.py` stays green) — and it runs only
   under an explicit durable-smoke invocation (cs3_container_smoke), never in a production flow.
-  Not CLI
-  commands — they are invoked by the docker-compose services, by the host-side launch-broker
-  unit, or injected by the workflow CLI's composition root.
+  These are infrastructure modules, not workflow launch alternatives. The manager's
+  `submit` verb and the OpenCode tool's `orchestrator: true` refuse without queueing.
+  The tool defaults to a host process with an explicit worktree. See the
+  [run-workflow skill](../agent_config/skills/run-workflow.md) for admission and continuation.
 - **archive lint policy** (decided in `cap_stabilization_release` p2, hard rule 3) — the
   `one-time` bucket is IMMUTABLE HISTORICAL MATERIAL (frozen migrations, never re-run), but it
   is kept ruff-clean rather than excluded: its findings were trivial auto-fixes (unused imports

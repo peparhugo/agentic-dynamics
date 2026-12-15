@@ -178,7 +178,8 @@ blanket-rejected.
 - **Routing** — per-task model recommendation + strategy simulation (`routing.py`,
   `step_routing.py`).
 - **Runtime RAG / Knowledge Base** — merged (`knowledge.py`/`retrieval.py`/`prompt_constructor.py`/
-  `knowledge_stream.py`), wired into `run_workflow()` as `rag_augment`, default OFF.
+  `knowledge_stream.py`), wired into `run_workflow()` as `rag_augment`; ON by default since
+  2026-09-24 (specs may opt out with `rag_augment: false`).
 - **Spec/compiler** — `experiment_spec.py` + `compile_experiment.py` (both written), the
   `requires`/`produces` gate, `spec_status.py`.
 - **Supervisor + workflow runner + test runner** — `supervisor.py` (observe-only), `workflow_runner.py`

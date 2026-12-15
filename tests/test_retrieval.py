@@ -738,23 +738,11 @@ def test_lexical_leg_derives_join_content_hash_when_store_lacks_it():
     assert cand.join_content_hash == compute_content_hash(text)
 
 
-def _no_embedder(monkeypatch):
-    """Force the cosine-collapse to degrade to a no-op (deterministic pair tests)."""
-    import agentic_dynamics.knowledge.embeddings as embeddings
-
-    class _Unavailable:
-        def __init__(self, *args, **kwargs):
-            raise RuntimeError("ollama unavailable in this test")
-
-    monkeypatch.setattr(embeddings, "EmbeddingClient", _Unavailable)
-
-
-def test_seeded_same_content_pair_is_detected_by_the_join(monkeypatch):
+def test_seeded_same_content_pair_is_detected_by_the_join(no_retrieval_embeddings):
     # H1 shape: the SAME text indexed under DIFFERENT ids on the two legs — the
     # id-based fusion check can never fire (ids differ), but the content join must.
     from agentic_dynamics.knowledge.knowledge import compute_content_hash
 
-    _no_embedder(monkeypatch)
     text = "the same websocket reload protocol documented under two ids"
     dense = _FakeDenseStore([_dense_hit("dense-id", text, authority="source")])
     graph = _FakeGraph(lexical_hits=[_lexical_hit_without_hash(cid="lexical-id", text=text)])
@@ -774,9 +762,8 @@ def test_seeded_same_content_pair_is_detected_by_the_join(monkeypatch):
     assert shared == {compute_content_hash(text)}
 
 
-def test_distinct_content_pair_never_joins(monkeypatch):
+def test_distinct_content_pair_never_joins(no_retrieval_embeddings):
     # H2 shape: genuinely distinct texts on the two legs must never form a pair.
-    _no_embedder(monkeypatch)
     dense = _FakeDenseStore(
         [_dense_hit("d1", "quantum entanglement of distant particles", authority="source")]
     )
@@ -1495,11 +1482,10 @@ def _finding_and_code_hits():
     return [code, finding]  # code first in raw leg order (rank 0), finding second (rank 1)
 
 
-def test_findings_query_returns_the_finding_above_code(monkeypatch):
+def test_findings_query_returns_the_finding_above_code(no_retrieval_embeddings):
     # (a) A phase-objective/findings-shaped query over a synthetic corpus (a finding record +
     # a code record both matching) returns the finding FIRST — the source-type prior overcomes
     # the code record's better raw dense rank.
-    _no_embedder(monkeypatch)
     attempt = retrieve(
         FINDINGS_QUERY,
         dense_store=_FakeDenseStore(_finding_and_code_hits()),
@@ -1519,11 +1505,10 @@ def test_findings_query_returns_the_finding_above_code(monkeypatch):
     assert attempt.weights_version == WEIGHTS_VERSION
 
 
-def test_neutral_query_keeps_code_first_and_identity_scores(monkeypatch):
+def test_neutral_query_keeps_code_first_and_identity_scores(no_retrieval_embeddings):
     # The same corpus under a NEUTRAL-shaped query must NOT be re-ranked by source type: code
     # keeps its better raw position and every fused score equals the pre-existing computation
     # (no blanket code suppression, no source-type prior in neutral shape).
-    _no_embedder(monkeypatch)
     attempt = retrieve(
         "store the completed phase rows in the ledger store",
         dense_store=_FakeDenseStore(_finding_and_code_hits()),
@@ -1553,10 +1538,9 @@ def test_neutral_query_keeps_code_first_and_identity_scores(monkeypatch):
     assert finding.fused_score == pytest.approx(expected_finding)
 
 
-def test_code_query_keeps_code_first_even_when_finding_is_raw_better(monkeypatch):
+def test_code_query_keeps_code_first_even_when_finding_is_raw_better(no_retrieval_embeddings):
     # (b) A code-shaped query (a function name + structure words) returns the code record
     # FIRST — even when the finding record occupies the better raw dense position.
-    _no_embedder(monkeypatch)
     hits = list(reversed(_finding_and_code_hits()))  # finding@0 (raw better), code@1
     attempt = retrieve(CODE_QUERY, dense_store=_FakeDenseStore(hits))
     assert classify_query_shape(attempt.query_plan) is QueryShape.CODE
@@ -2985,7 +2969,7 @@ def test_dense_filter_repository_union_over_requested_and_shared():
     assert _dense_filter({"shared_repository_ids": []}) == {}
 
 
-def test_retrieve_shared_scope_union_keeps_shared_and_excludes_foreign():
+def test_retrieve_shared_scope_union_keeps_shared_and_excludes_foreign(no_retrieval_embeddings):
     """F2: shared scope stays retrievable (where + local filter); a foreign private scope does not."""
     requested = _dense_hit("requested", "websocket finding from the requested cell")
     requested["metadata"]["repository_id"] = "cell-a"
@@ -3143,7 +3127,7 @@ def test_acl_excluded_authorized_shared_acl_contract():
     assert acl_excluded("cell-c", "") is False
 
 
-def test_retrieve_authorized_shared_acl_decision_reaches_evidence():
+def test_retrieve_authorized_shared_acl_decision_reaches_evidence(no_retrieval_embeddings):
     """Under the NORMAL private-ACL config + an explicit shared-history hint, a shared decision
     carrying its OWN ACL reaches selection, while a foreign private ACL is excluded.
 
@@ -3408,7 +3392,9 @@ def test_run_findings_grant_run_scope_boundary_real_retrieve_path():
     assert {c.id for c in impl.selected_evidence} == {"k-project"}
 
 
-def test_same_candidate_namespace_serves_neither_runs_findings_through_run_findings():
+def test_same_candidate_namespace_serves_neither_runs_findings_through_run_findings(
+    no_retrieval_embeddings,
+):
     """R2 acceptance falsifier (u3): TWO unrelated runs in the SAME candidate namespace.
 
     The adversarial review's measured falsifier placed a run-A finding and a run-B finding in
@@ -3499,7 +3485,7 @@ def test_same_candidate_namespace_serves_neither_runs_findings_through_run_findi
     assert "k-finding-A" not in {c.id for c in positive.selected_evidence}
 
 
-def test_same_derived_telemetry_namespace_serves_neither_runs_findings():
+def test_same_derived_telemetry_namespace_serves_neither_runs_findings(no_retrieval_embeddings):
     """u3(b) (retrieval_serving REPAIR ROUND 3): the SAME-DERIVED-NAMESPACE falsifier at the
     ``retrieve`` seam.
 

@@ -515,6 +515,37 @@ def test_control_epoch_advances_on_attempt_start_and_finish(db):
     assert db.control_epoch() == base + 4
 
 
+def test_control_epoch_advances_on_decision_and_receipt_records(db):
+    """Gate, approval, command and promotion writes all move the packet's change token."""
+    run_id = make_run(db, candidate_sha="a" * 40)
+    base = db.control_epoch()
+
+    db.record_gate_result(
+        run_id,
+        step_id="checkpoint",
+        verdict=GateVerdict.PASS,
+        candidate_sha="a" * 40,
+    )
+    assert db.control_epoch() == base + 1
+
+    db.record_approval(
+        run_id,
+        gate_id="",
+        candidate_sha="a" * 40,
+        operator="controller",
+        purpose="checkpoint",
+    )
+    assert db.control_epoch() == base + 2
+
+    command = db.record_command_intent("approve", actor="aio", run_id=run_id)
+    assert db.control_epoch() == base + 3
+    db.complete_command(command.command_id, state="completed", receipt={"approval_id": "x"})
+    assert db.control_epoch() == base + 4
+
+    db.record_promotion(run_id, candidate_sha="a" * 40, base_sha="0" * 40, by="controller")
+    assert db.control_epoch() == base + 5
+
+
 def test_runs_can_be_filtered_by_state_and_spec(db):
     """The control packet's queries: what is in flight, what is awaiting, what failed."""
     first = make_run(db, spec_name="alpha")

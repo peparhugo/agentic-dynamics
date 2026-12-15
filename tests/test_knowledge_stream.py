@@ -11,25 +11,13 @@ import socket
 
 import pytest
 
-# Use a dedicated TEST DB, never the production knowledge stream (DB 2), so a
-# per-test flushdb() cannot wipe the live corpus.
-os.environ.setdefault("FINOPS_KB_DB", "15")
-
 from agentic_dynamics.knowledge import knowledge_stream as ks
 from agentic_dynamics.knowledge.knowledge import KnowledgeEvent
 
-#: The DB every fixture in this module connects to, resolved HERE rather than relied upon
-#: through ``ks.REDIS_DB``.
-#:
-#: ``ks.REDIS_DB`` — and therefore ``connect()``'s ``db`` default, which is bound at function
-#: definition time — resolves when ``instrument.knowledge_stream`` is FIRST imported. Running
-#: this file alone, that is the line above, so the default was 15. But any sibling test module
-#: that imports anything from ``instrument`` pulls ``knowledge_stream`` in through the package
-#: ``__init__`` first, and in a combined pytest invocation the default was therefore already
-#: bound to the production value (2) before ``os.environ.setdefault`` ever ran — so the
-#: fixtures below would ``flushdb()`` the LIVE knowledge stream. Passing this constant
-#: explicitly makes the isolation independent of import order.
-TEST_DB = int(os.environ["FINOPS_KB_DB"])
+#: Dedicated test DB, never derived from FINOPS_KB_DB (production knowledge stream is DB 2).
+#: Every redis2 fixture passes this explicitly instead of using ks.connect()'s import-order
+#: dependent default, so a per-test flushdb() can never reach the live corpus.
+TEST_DB = 15
 
 try:
     _probe = socket.create_connection(("127.0.0.1", 6380), timeout=2)
@@ -40,7 +28,7 @@ except Exception:
 
 pytestmark = [
     pytest.mark.skipif(not _REDIS_OK, reason="Redis not available on 6380"),
-    pytest.mark.external,  # flushes its own test DB (FINOPS_KB_DB=15) but needs live Redis on 6380
+    pytest.mark.external,  # flushes its own dedicated TEST_DB (15), needs Redis on 6380
 ]
 
 
@@ -134,11 +122,10 @@ def _publish_file_event(
 # ── Contract constants ──────────────────────────────────────────
 
 def test_contract_constants():
-    # REDIS_DB is env-driven (FINOPS_KB_DB) so tests never flush production DB 2. Assert the
-    # invariant that actually protects the live corpus — the DB this module's fixtures connect
-    # to — rather than ``ks.REDIS_DB``, whose value depends on which test module imported
-    # ``knowledge_stream`` first (see TEST_DB's comment).
+    # The protected invariant is the DB this module's fixtures use: a hard-coded dedicated
+    # DB, independent of FINOPS_KB_DB and of import order through ks.REDIS_DB.
     assert TEST_DB == 15
+    assert TEST_DB not in {0, 1, 2}
     assert ks.STREAM_KEY == "kb:v1:changes"
     assert ks.DEAD_LETTER_KEY == "kb:v1:dead_letter"
     assert ks.CONSUMER_GROUPS == (

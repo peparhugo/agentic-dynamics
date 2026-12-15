@@ -137,6 +137,45 @@ def test_awaiting_run_receipt_is_only_recorded_when_a_receipt_exists(monkeypatch
     assert after["decision.receipt"] == "recorded"
 
 
+def test_stale_approval_and_empty_completed_receipt_are_not_recorded(monkeypatch, tmp_path):
+    """Only a matching-candidate approval or a non-empty parsed receipt records a decision."""
+    db_path = tmp_path / "control.db"
+    run_id, sha = _seed_awaiting(db_path)
+    db = ControlDB.open(db_path)
+    try:
+        db.record_approval(
+            run_id, gate_id="gate-d5", candidate_sha="b" * 40, operator="dr-seuss"
+        )
+        command = db.record_command_intent("approve", actor="aio", run_id=run_id, candidate_sha=sha)
+        db.complete_command(command.command_id, state="completed", receipt={})
+    finally:
+        db.close()
+    _stub_glance(monkeypatch, db_path)
+
+    row = _row_for(glance.build_glance(object()), run_id)
+    assert row["decision.receipt"] == "missing"
+
+
+def test_glance_decision_and_row_eligibility_follow_safe_actions(monkeypatch, tmp_path):
+    """An unbound promotable offers cancel, never promote, on both glance surfaces."""
+    db_path = tmp_path / "control.db"
+    db = ControlDB.open(db_path)
+    try:
+        run = db.create_run(
+            spec_name="flow", model="m", state=RunState.RUNNING, reason="start", candidate_sha=""
+        )
+        db.transition_run(run.run_id, RunState.VERIFYING, reason="verify")
+        db.transition_run(run.run_id, RunState.PROMOTABLE, reason="done")
+        run_id = run.run_id
+    finally:
+        db.close()
+    _stub_glance(monkeypatch, db_path)
+
+    payload = glance.build_glance(object())
+    assert payload["attention"]["decision"]["kind"] == "cancel"
+    assert _row_for(payload, run_id)["decision.eligibility"] == "cancel"
+
+
 def test_attempt_number_comes_from_attempt_records_not_a_default(monkeypatch, tmp_path):
     """A retried phase reads its real attempt depth; no rows stays unknown (never 1)."""
     db_path = tmp_path / "control.db"
@@ -316,6 +355,14 @@ def test_visual_verify_node_never_greens_an_unknown_measured_token() -> None:
     assert "function verifyState(" in visuals
     assert 'verifyState(run["evidence.measured"])' in visuals
     assert '.indexOf("pending") >= 0 ? "unknown" : "ok"' not in visuals
+
+
+def test_restored_client_does_not_treat_failed_rows_as_decisions_owed() -> None:
+    app = _read("app.js")
+    body = app[app.index("function runLeads("):]
+    body = body[: body.index("\n  }") + 4]
+    assert 'entry.state === "failed"' not in body
+    assert 'entry["attention.state"] === "active"' in body
 
 
 def test_restored_feed_formats_recorded_timestamps_not_fixed_ages() -> None:

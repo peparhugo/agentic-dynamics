@@ -3,7 +3,7 @@
 Ownership: routing (``routing``/``step_routing``), the signal store, the observe-only
 supervisor (``supervisor``), telemetry (``live``), pipeline status + queue steering, the
 observation/actuation producers, and (since I0–I7) the Context Abstraction Plane —
-``docs/designs/current/context_abstraction_design.md``.
+``docs/architecture/current/context_abstraction_design.md``.
 
 The CAP pipe, increment by increment (each module's own docstring is the authority; this is the
 map): ``facts.py`` (I0 — ``CanonicalFact``/``FACT_PREDICATES``/``EPISTEMIC_MAP``/``verify_chain``,
@@ -24,7 +24,7 @@ decision is admitted; falls back to ``step_routing`` on any refusal; wired via t
 **Every CAP seam is OFF by default and stays that way until an operator explicitly flips it.**
 No committed spec sets ``control_route: true`` (design §9 I7: "opt in only after the shadow
 comparison shows non-inferior loss" — that campaign data does not exist yet); see
-``docs/context_abstraction/implementation_notes.md`` for the flip procedure and
+``docs/architecture/current/context_abstraction_design.md`` §9 for the flip procedure and
 ``scripts/{context_snapshot_report,shadow_decision_report,decision_arm_comparison}.py`` for the
 measured evidence an operator needs before flipping it.
 

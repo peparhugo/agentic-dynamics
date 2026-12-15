@@ -52,9 +52,7 @@ BENIGN_READ_ONLY_PHRASE = "benign read-only exception"
 
 #: The docker invocation list-literal subcommands (a real docker CLI call, not the word
 #: "docker" in prose or a keyword vocabulary).
-_DOCKER_SUBCOMMANDS = (
-    "ps|run|compose|rm|images|exec|pull|build|create|start|stop|inspect|logs|network|volume|info|version"
-)
+_DOCKER_SUBCOMMANDS = "ps|run|compose|rm|images|exec|pull|build|create|start|stop|inspect|logs|network|volume|info|version"
 _DOCKER_INVOCATION_RE = re.compile(r'docker",\s*"(' + _DOCKER_SUBCOMMANDS + r")")
 
 #: The stale socket-holder phrases f6 removes. Each asserts the PRE-b3 reality (a container —
@@ -91,9 +89,7 @@ def _module_docstring(src: str) -> str:
 def _helper_docstring(src: str) -> str:
     """The ``_chromadb_docker_ps`` docstring (the text between its ``def`` and its body),
     whitespace-normalized."""
-    match = re.search(
-        r"def _chromadb_docker_ps\(\) -> str:\n\s+\"\"\"(.*?)\"\"\"", src, re.DOTALL
-    )
+    match = re.search(r"def _chromadb_docker_ps\(\) -> str:\n\s+\"\"\"(.*?)\"\"\"", src, re.DOTALL)
     assert match is not None, "no _chromadb_docker_ps helper with a docstring found"
     return re.sub(r"\s+", " ", match.group(1))
 
@@ -109,7 +105,9 @@ def test_snapshot_module_docstring_documents_the_docker_exception():
         "to the ONLY-caller rule"
     )
     assert BENIGN_READ_ONLY_PHRASE in doc
-    assert "scripts/fleet/launch_broker.py" in doc  # fast-safe: asserts on committed prose — no live call
+    assert (
+        "scripts/fleet/launch_broker.py" in doc
+    )  # fast-safe: asserts on committed prose — no live call
 
 
 def test_snapshot_docker_call_site_has_a_documenting_docstring():
@@ -119,7 +117,9 @@ def test_snapshot_docker_call_site_has_a_documenting_docstring():
     helper_doc = _helper_docstring(src)
     assert DOCUMENTED_EXCEPTION_PHRASE in helper_doc
     assert BENIGN_READ_ONLY_PHRASE in helper_doc
-    assert "docker" in helper_doc and "chromadb" in helper_doc  # fast-safe: asserts on committed prose — no live call
+    assert (
+        "docker" in helper_doc and "chromadb" in helper_doc
+    )  # fast-safe: asserts on committed prose — no live call
 
 
 def test_snapshot_has_exactly_one_docker_invocation_site():
@@ -127,13 +127,15 @@ def test_snapshot_has_exactly_one_docker_invocation_site():
     script lives inside the documented helper — no second (untyped) caller can appear."""
     src = SNAPSHOT.read_text(encoding="utf-8")
     assert src.count('"docker"') == 1, (
-        "system_snapshot must contain exactly one \"docker\" invocation literal (the "
+        'system_snapshot must contain exactly one "docker" invocation literal (the '
         "documented _chromadb_docker_ps helper)"
     )
     # …and that single literal sits in the documented helper, never in main().
     head, _tail = src.split("def main()", 1)
     assert '"docker"' in head, "the docker invocation must live in a helper, not in main()"
-    assert "_chromadb_docker_ps()" in _tail, "main() must call the documented helper"  # fast-safe: asserts on committed prose — no live call
+    assert "_chromadb_docker_ps()" in _tail, (
+        "main() must call the documented helper"
+    )  # fast-safe: asserts on committed prose — no live call
 
 
 def test_no_second_untyped_docker_caller_in_maintained_non_fleet_code():
@@ -162,7 +164,9 @@ def _f6_surfaces() -> list[tuple[str, str]]:
     """The f6 grep surface: the Containerfile + the agent_config sources + every rendered root/
     opencode/claude markdown surface (the surfaces are derived from agent_config — regenerated,
     never hand-edited, so a stale render here is as much a finding as a stale source)."""
-    out: list[tuple[str, str]] = [(str(CONTAINERFILE.relative_to(ROOT)), CONTAINERFILE.read_text(encoding="utf-8"))]
+    out: list[tuple[str, str]] = [
+        (str(CONTAINERFILE.relative_to(ROOT)), CONTAINERFILE.read_text(encoding="utf-8"))
+    ]
     for base, glob in (
         (AGENT_CONFIG, "*.md"),
         (ROOT, "AGENTS.md"),
@@ -185,8 +189,12 @@ def test_containerfile_describes_no_socket_holder_state():
     # Positive direction: it describes the broker reality instead — and no longer names the
     # socket path at all (the socket-holder era named it; the broker era names the host unit).
     assert "host-side launch broker" in text  # fast-safe: asserts on committed prose — no live call
-    assert "docker socket" in text  # fast-safe: asserts broker-era prose exists in the generated surfaces — no live call
-    assert "/var/run/docker.sock" not in text  # fast-safe: asserts on committed prose — no live call
+    assert (
+        "docker socket" in text
+    )  # fast-safe: asserts broker-era prose exists in the generated surfaces — no live call
+    assert (
+        "/var/run/docker.sock" not in text
+    )  # fast-safe: asserts on committed prose — no live call
 
 
 def test_agent_config_sources_describe_no_socket_holder_state():
@@ -210,7 +218,7 @@ def test_rendered_surfaces_describe_no_socket_holder_state():
         for phrase in STALE_SOCKET_HOLDER_PHRASES:
             if phrase in text:
                 stale_in.setdefault(rel, []).append(phrase)
-    assert stale_in == {}, f"rendered surfaces still carry stale socket-holder prose: {stale_in}"  # fast-safe: asserts on committed prose — no live call
+    assert not stale_in, f"Stale rendered descriptions: {stale_in}"
 
 
 def test_rendered_surfaces_carry_the_broker_reality():
@@ -219,12 +227,31 @@ def test_rendered_surfaces_carry_the_broker_reality():
     the docker call; no container mounts the docker socket) — the text a socket-holder revert
     would delete."""
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    assert "emits every launch as a typed request over the unix-socket seam" in agents  # fast-safe: asserts on committed prose — no live call
-    assert "the docker socket's only home" in agents  # fast-safe: asserts on committed prose — no live call
-    skill = (ROOT / ".opencode" / "skills" / "run-workflow" / "SKILL.md").read_text(encoding="utf-8")
-    assert "No container mounts the docker socket" in skill  # fast-safe: asserts on committed prose — no live call
-    assert "host broker's unix-socket seam" in skill  # fast-safe: asserts on committed prose — no live call
+    assert (
+        "emits every launch as a typed request over the unix-socket seam" in agents
+    )  # fast-safe: asserts on committed prose — no live call
+    assert (
+        "the docker socket's only home" in agents
+    )  # fast-safe: asserts on committed prose — no live call
+    skill = (ROOT / ".opencode" / "skills" / "run-workflow" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert (
+        "No container mounts the docker socket" in skill
+    )  # fast-safe: asserts on committed prose — no live call
+    assert (
+        "host broker's unix-socket seam" in skill
+    )  # fast-safe: asserts on committed prose — no live call
     claude_skill = (ROOT / ".claude" / "skills" / "run-workflow" / "SKILL.md").read_text(
         encoding="utf-8"
     )
     assert claude_skill == skill, "the two platform skill surfaces must render identically"
+
+
+def test_workflow_guidance_does_not_offer_retired_fleet_submission():
+    for path in ("rules.md", "agents/aio-control.md", "skills/run-workflow.md"):
+        text = (ROOT / "agent_config" / path).read_text(encoding="utf-8")
+        assert "Docker workflow launch is retired" in text, path
+        assert "SUBMIT through the fleet" not in text, path
+        assert "opt into Docker" not in text, path
+        assert "--resume --parent-run-id" in text, path

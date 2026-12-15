@@ -1592,7 +1592,13 @@ def build_evidence_cards(runs: list[dict[str, Any]]) -> list[EvidenceCard]:
 # ── Orchestration ───────────────────────────────────────────────
 
 
-def _coerce_authority(value: Any) -> Authority:
+def _coerce_retrieved_authority(value: Any) -> Authority:
+    """Parse retrieved metadata, falling back to least authority on malformed values.
+
+    This is deliberately more forgiving than ``knowledge._coerce_authority``, which is used
+    when parsing durable records and must reject unknown authorities. Retrieved candidate
+    metadata can be sparse or corrupt; it must never gain authority from that ambiguity.
+    """
     if isinstance(value, Authority):
         return value
     if isinstance(value, str):
@@ -2049,7 +2055,7 @@ def retrieve(
         source_type = _resolve_source_type(
             meta, text, cid, resolver=source_type_resolver, leg_errors=leg_errors
         )
-        authority = _coerce_authority(meta.get("authority"))
+        authority = _coerce_retrieved_authority(meta.get("authority"))
         if not _candidate_allowed(
             source_type,
             pattern_projection=plan.pattern_projection,
@@ -2104,7 +2110,7 @@ def retrieve(
         source_type = _resolve_source_type(
             props, text, cid, resolver=source_type_resolver, leg_errors=leg_errors
         )
-        authority = _coerce_authority(props.get("authority"))
+        authority = _coerce_retrieved_authority(props.get("authority"))
         if not _candidate_allowed(
             source_type,
             pattern_projection=plan.pattern_projection,
@@ -2289,7 +2295,7 @@ def retrieve(
                     resolver=source_type_resolver,
                     leg_errors=leg_errors,
                 )
-                authority = _coerce_authority(props.get("authority"))
+                authority = _coerce_retrieved_authority(props.get("authority"))
                 # Review-4 A2: an EXPANDED neighbor must pass the same freshness/commit
                 # gate as a direct candidate. Without this, a stale SOURCE neighbor could
                 # be appended after fusion and selected, bypassing the SOURCE commit gate.

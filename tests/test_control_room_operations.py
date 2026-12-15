@@ -135,6 +135,8 @@ def test_unbound_promotable_is_a_cancel_with_no_candidate(tmp_path):
     assert rows[0]["candidate"] == "no candidate"
     assert rows[0]["spec_name"] == "flow"
     assert snapshot["summary"]["decisions_owed"]["value"] == 1
+    active = next(row for row in snapshot["active_runs"] if row["run_id"] == run.run_id)
+    assert active["decision.eligibility"] == "cancel"
 
 
 def test_absent_data_stays_absent_and_degraded_is_named(tmp_path):

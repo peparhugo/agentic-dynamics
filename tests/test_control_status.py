@@ -318,6 +318,63 @@ def test_awaiting_run_without_a_gate_row_still_yields_an_approve(db) -> None:
     assert [a["action"] for a in packet["safe_actions"] if a["action"] == "approve"] == ["approve"]
 
 
+def test_mechanical_gate_verdicts_do_not_become_approval_obligations(db) -> None:
+    """A fired commit-prefix/relabel/deploy gate is a phase verdict, not a pending human gate."""
+    mechanical = seed_run(db, state=RunState.AWAITING_APPROVAL)
+    db.record_gate_result(
+        mechanical.run_id,
+        step_id="p1",
+        verdict=GateVerdict.FAIL,
+        candidate_sha=mechanical.candidate_sha,
+        executor="orchestrator",
+        evidence={"reason": "COMMIT_PREFIX"},
+        gate_id="gate-mechanical",
+    )
+    packet = build(db)
+    entries = [e for e in packet["awaiting_approvals"] if e["run_id"] == mechanical.run_id]
+    assert entries == [
+        {
+            "run_id": mechanical.run_id,
+            "gate_id": "",
+            "candidate_sha": mechanical.candidate_sha,
+            "spec_name": mechanical.spec_name,
+            "purpose": "checkpoint",
+        }
+    ]
+    assert [
+        a for a in packet["safe_actions"]
+        if a["action"] == SafeAction.APPROVE.value and a["run_id"] == mechanical.run_id
+    ] == [{
+        "action": "approve",
+        "run_id": mechanical.run_id,
+        "gate_id": "",
+        "candidate_sha": mechanical.candidate_sha,
+    }]
+
+    human = seed_run(db, state=RunState.AWAITING_APPROVAL, candidate_sha="b" * 40)
+    db.record_gate_result(
+        human.run_id,
+        step_id="p1",
+        verdict=GateVerdict.FAIL,
+        candidate_sha=human.candidate_sha,
+        executor="orchestrator",
+        evidence={"reason": "RELABEL"},
+        gate_id="gate-mechanical-2",
+    )
+    db.record_gate_result(
+        human.run_id,
+        step_id="checkpoint",
+        verdict=GateVerdict.PASS,
+        candidate_sha=human.candidate_sha,
+        executor="pytest",
+        gate_id="gate-human",
+    )
+    packet = build(db)
+    assert [e["gate_id"] for e in packet["awaiting_approvals"] if e["run_id"] == human.run_id] == [
+        "gate-human"
+    ]
+
+
 def test_an_already_approved_gate_is_not_offered_again(db) -> None:
     """The negative direction: an approved gate stops appearing.
 
