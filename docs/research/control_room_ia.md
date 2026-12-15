@@ -4,6 +4,8 @@ status: accepted
 
 # Control Room — the one resting screen: the canonical glance contract (campaign `control_room_research_repair2`, phases `q2_glance_proof` + `q5_adversary_ia`)
 
+> Related proposal: [Watchstation system design](../designs/proposed/watchstation_system_design.md) describes an operator-specific attention layer over these existing surfaces. It does not replace this contract.
+
 **Date:** 2026-09-11
 **Question answered:** can ONE resting screen answer the operator glance needs `ON-G1..G7`
 (`docs/research/control_room_questions.md` §4.1) with **no interaction**, and where exactly is
