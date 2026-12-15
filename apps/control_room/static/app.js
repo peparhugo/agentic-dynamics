@@ -3199,10 +3199,10 @@
     return value
   }
 
-  /** True when the packet puts the run in decisions-owed, or its emitted state needs a human. */
+  /** True only when the server puts this run in the decisions-owed block. */
   function runLeads(entry, attentionEntry) {
     if (attentionEntry) return true
-    return entry.state === "awaiting_approval" || entry.state === "failed"
+    return entry["attention.state"] === "active"
   }
 
   /** Build one E10 field's value node from the packet row. Never re-derives a packet value. */

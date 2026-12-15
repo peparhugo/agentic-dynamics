@@ -53,6 +53,7 @@ from apps.control_room.services.run_evidence import (
     _recorded_ledger,
     _token,
     _workspace_target,
+    command_has_receipt,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import only for static typing
@@ -71,11 +72,6 @@ _SSE_POLL_SECONDS = 2.0
 def _utc_now() -> str:
     """Canonical UTC timestamp for the projection envelope (matches the server convention)."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
-
-def _unknown_field(age: int = 0) -> dict[str, Any]:
-    """A system dimension that could not be observed: ``unknown`` state, explicit age."""
-    return {"state": "unknown", "age_seconds": age}
 
 
 def _read_control_state() -> tuple[dict[str, Any] | None, dict[str, dict[str, Any]]]:
@@ -248,55 +244,10 @@ def _trust_block(
 
 
 def _decision(packet: dict[str, Any] | None) -> dict[str, Any]:
-    """The highest-priority pending decision, or an explicit ``none``/``unknown``.
+    """The Operations service owns the summary; this route wrapper preserves the surface."""
+    from apps.control_room.services import operations as ops
 
-    The queue is the packet's own ``awaiting_approvals`` then ``promotable_runs``; the
-    eligibility token is the action the packet's DERIVED ``safe_actions`` already vouch for.
-    A missing control plane yields ``unknown`` — "no pending decision" is an assertion an
-    unread plane cannot support.
-    """
-    if packet is None:
-        return {
-            "state": "unknown",
-            "target": "unknown",
-            "kind": "unknown",
-            "epoch": 0,
-            "authority": "unknown",
-            "eligibility": "unknown",
-        }
-    epoch = int(packet.get("control_epoch", 0))
-    # The packet's `safe_actions` is the DERIVED authority for what may be done; the decision
-    # object mirrors only its `approve` entries. The queue itself is `awaiting_approvals`.
-    safe = {(str(a.get("action")), str(a.get("run_id"))) for a in packet.get("safe_actions", [])}
-    for entry in packet.get("awaiting_approvals", []):
-        run_id = str(entry.get("run_id", "none"))
-        if ("approve", run_id) in safe or not safe:
-            return {
-                "state": "pending",
-                "target": run_id,
-                "kind": "approve",
-                "epoch": epoch,
-                "authority": "controller",
-                "eligibility": "approve",
-            }
-    promotable = packet.get("promotable_runs", [])
-    if promotable:
-        return {
-            "state": "pending",
-            "target": str(promotable[0].get("run_id", "none")),
-            "kind": "promote",
-            "epoch": epoch,
-            "authority": "controller",
-            "eligibility": "promote",
-        }
-    return {
-        "state": "none",
-        "target": "none",
-        "kind": "none",
-        "epoch": epoch,
-        "authority": "none",
-        "eligibility": "none",
-    }
+    return ops.decision_summary(packet)
 
 
 def _risk(packet: dict[str, Any] | None) -> dict[str, Any]:
@@ -400,7 +351,7 @@ def _row_events(detail: dict[str, Any] | None, *, limit: int = 8) -> list[dict[s
             }
         )
     for command in detail.get("commands") or []:
-        receipt = " · receipt" if str(command.get("receipt_json") or "").strip() else ""
+        receipt = " · receipt" if command_has_receipt(command) else ""
         events.append(
             {
                 "id": str(command.get("command_id") or ""),
@@ -416,7 +367,13 @@ def _row_events(detail: dict[str, Any] | None, *, limit: int = 8) -> list[dict[s
     return events[-limit:] if limit > 0 else events
 
 
-def _run_row(run: dict[str, Any], *, epoch: int, detail: dict[str, Any] | None) -> dict[str, Any]:
+def _run_row(
+    run: dict[str, Any],
+    *,
+    epoch: int,
+    detail: dict[str, Any] | None,
+    decision_actions: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Project one packet run reference + its control records into the 16-field row schema.
 
     Every field the gate requires at rest is present and non-empty. Fields the records answer
@@ -431,9 +388,8 @@ def _run_row(run: dict[str, Any], *, epoch: int, detail: dict[str, Any] | None) 
     completed = int(run.get("phases_completed", 0))
     total = int(run.get("phases_total", 0))
     sha = str(run.get("candidate_sha") or "uncommitted")
-    awaiting = state == "awaiting_approval"
-    promotable = state == "promotable"
-    eligibility = "approve" if awaiting else ("promote" if promotable else "inspect")
+    run_id = str(run.get("run_id", "unknown"))
+    eligibility = (decision_actions or {}).get(run_id, "inspect")
     ledger = _recorded_ledger(detail)
     return {
         "session.identity": str(run.get("run_id", "unknown")),
@@ -447,7 +403,7 @@ def _run_row(run: dict[str, Any], *, epoch: int, detail: dict[str, Any] | None) 
         "run.live": "live" if state not in {"failed", "cancelled", "quarantined"} else "not-live",
         "source.commit": sha,
         "cost.provenance": _cost_provenance(run, detail, ledger),
-        "attention.state": "active" if awaiting else "none",
+        "attention.state": "active" if eligibility != "inspect" else "none",
         "evidence.advisory": _narration_state(detail, ledger),
         "evidence.measured": _measured_state(detail, ledger),
         "evidence.source": f"commit {sha}",
@@ -573,9 +529,20 @@ def build_glance(services: ControlRoomServices) -> dict[str, Any]:
     trust = _trust_block(packet, projections, system)
     epoch = trust["epoch"]
 
+    actions: dict[str, str] = {}
+    if packet is not None:
+        from apps.control_room.services import operations as ops
+
+        actions = ops.decision_actions(packet)
+
     def _rows(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
-            _run_row(run, epoch=epoch, detail=details.get(str(run.get("run_id") or "")))
+            _run_row(
+                run,
+                epoch=epoch,
+                detail=details.get(str(run.get("run_id") or "")),
+                decision_actions=actions,
+            )
             for run in runs
         ]
 

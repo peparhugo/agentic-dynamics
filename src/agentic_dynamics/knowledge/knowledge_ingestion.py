@@ -45,7 +45,7 @@ from agentic_dynamics.knowledge.knowledge import (
 )
 from agentic_dynamics.knowledge.record_factory import (
     _now_iso,
-    _sha256_bytes,
+    record_artifact_hash,
     record_to_artifact,
 )
 from agentic_dynamics.knowledge.record_factory import (
@@ -375,7 +375,7 @@ def record_to_event(
         operation=operation,
         source_uri=artifact_uri(record.knowledge_id),
         source_revision=record.commit_sha,
-        content_hash=_sha256_bytes(record_to_artifact(record)),
+        content_hash=record_artifact_hash(record),
         occurred_at=_now_iso(now),
         schema_version=SCHEMA_VERSION,
         event_id=record.knowledge_id,

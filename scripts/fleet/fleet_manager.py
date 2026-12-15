@@ -9,7 +9,7 @@ supervisor **commanding the orchestrator** over Redis ``fleet:commands``
 host-side launch broker (the docker socket's only home; fb2_broker_hostside) before any
 docker call happens.
 
-This daemon does three things, all **read-only** with respect to spawning:
+The public commands do not launch workflows:
 
     watch     — the read-only watcher: queue depths + worker heartbeats + DLQ counts ->
                 the board (a Redis JSON key + a per-line log), on a fixed cadence. It never
@@ -17,12 +17,8 @@ This daemon does three things, all **read-only** with respect to spawning:
     status    — one-shot dump of the board (machine-readable JSON with ``--json``).
     resize / drain / restart — LPUSH a bounded command onto ``fleet:commands`` for the
                 orchestrator to validate and execute (the supervisor's "hands", D-14).
-    submit    — LPUSH a spec/goal/model/workdir submit command onto ``fleet:commands`` and
-                record a "launching" job on the board; the orchestrator's spawn-wrapper
-                (``scripts/fleet/spawn_wrapper.py:validate_submit_request``) is what actually
-                validates it BEFORE any container exists. This command never blocks or refuses
-                on a concurrent submit — there is no orchestrator lock (the isolation the
-                docker layer buys is a per-request property, not a scheduling one).
+    submit    — retired; refuses locally without connecting to Redis. Internal producers
+                (e.g. docs remediation) still use the queue and board functions below.
 
 A submitted job's board record then moves through ``launching -> running ->
 completed/failed`` as the spawn-wrapper's BRPOP consumer observes each transition
@@ -93,6 +89,10 @@ REQUESTS_KEY = "fleet:requests"
 #: would survive at most one tick.
 DOCS_DRIFT_KEY = "fleet:docs_drift"
 DEFAULT_INTERVAL = 15.0  # seconds between board refreshes
+SUBMIT_RETIRED = (
+    "Docker workflow launch is retired. This command does not queue jobs. "
+    "Host workflows require an explicit worktree; see the run-workflow skill."
+)
 
 # The queues the watcher surfaces (mirrors dlq.QUEUE_KEYS).
 STATUS_KEYS = {
@@ -385,21 +385,6 @@ def _derived_workspace_path(spec: str, digest: str) -> Path:
         or "run"
     )
     return worktrees_root / f"wt_{stem}_{digest[:8]}"
-
-
-def _candidate_workspace_path(
-    *, spec: str, digest: str, resume: bool = False, parent_run_id: str | None = None
-) -> Path:
-    """The candidate workspace for a request, WITHOUT touching anything (the retry probe).
-
-    A continuation's candidate is the parent's private clone (the repository that contains
-    its committed phases); a fresh submission's is the deterministic derived path.
-    """
-    if resume and str(parent_run_id or "").strip():
-        from agentic_dynamics.runtime.run_clone import run_clone_dir
-
-        return run_clone_dir(str(parent_run_id))
-    return _derived_workspace_path(spec, digest)
 
 
 def _main_tip() -> str:
@@ -870,29 +855,6 @@ def _derive_request_key(
     return f"auto:{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:32]}"
 
 
-def _request_entry_lookup(client: redis.Redis, key: str) -> tuple[bool, dict | None]:
-    """The submit path's retry probe: ``(exists, parsed_entry)``.
-
-    A hit means the submission was already claimed: the workspace must NOT be re-prepared —
-    the RETRY resolves the workspace from the retained record (nothing will run; the claim
-    reconciles or refuses the fingerprint mismatch). An entry that cannot be parsed still
-    reports ``exists=True`` so preparation is skipped; the atomic claim refuses it as
-    UNRESOLVED. A Redis error reads as "no entry": the submit itself needs Redis, so it will
-    fail loudly there.
-    """
-    try:
-        raw = client.hget(REQUESTS_KEY, key)
-    except Exception:  # noqa: BLE001 — never invent a new submission on a read blip
-        return False, None
-    if not raw:
-        return False, None
-    try:
-        entry = json.loads(raw)
-    except (TypeError, ValueError):
-        return True, None
-    return True, entry if isinstance(entry, dict) else None
-
-
 def _record_submission_in_task(*, aio: dict | None, job: dict, spec: str, workdir: str) -> str:
     """Record a submission into the AIO's durable task state; return a note ('' when clean).
 
@@ -985,7 +947,7 @@ def _send_submit_command(
     matches — any changed input (spec digest, goal, model, worktree, continuation,
     admission/execution settings) refuses (:class:`RequestKeyConflictError`), and a stored
     entry without a fingerprint is an explicit unresolved state
-    (:class:`RequestKeyUnresolvedError`). ``retry_safe=True`` (the ordinary tool path)
+    (:class:`RequestKeyUnresolvedError`). ``retry_safe=True``
     derives the key from the fingerprint SCOPED TO THE LOGICAL TASK (``task_identity``, the
     durable binding's task identity) when the caller supplied none, so an identical retry
     reconciles without the caller having to retain anything — while the SAME inputs from a
@@ -1071,7 +1033,6 @@ def _send_submit_command(
         command["task_identity"] = str(task_identity).strip()
     if key:
         command["request_key"] = key
-    if key:
         entry = json.dumps(
             {
                 "job_id": command["job_id"],
@@ -1377,183 +1338,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_prune.add_argument("--apply", action="store_true", help="delete the prunable clones")
     p_prune.add_argument("--json", action="store_true")
-    p_submit = sub.add_parser(
-        "submit", help="command the orchestrator to validate and launch a workflow job"
-    )
-    p_submit.add_argument(
-        "--spec", required=True, help="spec path, e.g. workflows/repository/<name>.yaml"
-    )
-    p_submit.add_argument(
-        "--fork-checkpoint",
-        default=None,
-        metavar="REF",
-        help="checkpoint ref for fork phases: '<workflow>/<attempt_id>' or "
-        "'latest:<workflow>' (resolved ONCE here and pinned into the "
-        "run request so queued siblings share one exact seed)",
-    )
-    p_submit.add_argument("--goal", required=True)
-    p_submit.add_argument("--model", required=True)
-    p_submit.add_argument(
-        "--workdir",
-        default=None,
-        help="a worktree path under FINOPS_WORKTREE_ROOT; OMITTED, the "
-        "preparation path selects/creates one (deterministic name, "
-        "reused across an identical retry; a continuation works from "
-        "the parent run's private clone at its candidate SHA)",
-    )
-    p_submit.add_argument(
-        "--task-identity",
-        default=None,
-        help="the durable TASK identity the submit belongs to (the AIO "
-        "binding's task_identity): retry-safe keys are scoped by it, "
-        "so identical inputs from a DIFFERENT task are a different "
-        "logical submission",
-    )
-    p_submit.add_argument(
-        "--json",
-        action="store_true",
-        help="emit the machine result (fleet-submit/v1) instead of human lines",
-    )
-    p_submit.add_argument(
-        "--image",
-        default=None,
-        help="optional per-job image for the spec's phase cells "
-        "(fleet/job-<name>, built via scripts/fleet/build.sh job <name> "
-        "— p3_base_image_caching); default: fleet/base",
-    )
-    p_submit.add_argument(
-        "--spec-sha256",
-        default=None,
-        help="sha256 of the spec file's bytes (source/spec identity — "
-        "verified by the broker before the compose call)",
-    )
-    p_submit.add_argument(
-        "--resume",
-        action="store_true",
-        help="the submit resumes an existing run (continuation identity — "
-        "the broker skips the main-freshness refusal)",
-    )
-    p_submit.add_argument(
-        "--parent-run-id",
-        default=None,
-        help="the control-db run id this submit continues (requires --resume)",
-    )
-    p_submit.add_argument(
-        "--admission-required",
-        action="store_true",
-        help="arm the admission gate in the orchestrator container "
-        "(FINOPS_ADMISSION_REQUIRED=1 — a submit WITHOUT this flag "
-        "while the host gate is armed is refused by the broker)",
-    )
-    p_submit.add_argument(
-        "--campaign-budget-usd",
-        type=float,
-        default=None,
-        help="the campaign budget ceiling the run applies to the lease "
-        "registry (distinct from any daily real-cash allowance)",
-    )
-    p_submit.add_argument(
-        "--campaign-concurrency",
-        type=int,
-        default=None,
-        help="the campaign concurrency cap the run applies to the lease registry",
-    )
-    p_submit.add_argument(
-        "--reserve-usd",
-        type=float,
-        default=None,
-        help="per-phase dollar reservation for per-token models "
-        "(FINOPS_RESERVE_USD — the armed gate DENIES without a stated "
-        "reserve: an unknown cost is never free)",
-    )
-    p_submit.add_argument(
-        "--hard-cap-usd",
-        type=float,
-        default=None,
-        help="per-lease dollar ceiling for per-token models (FINOPS_HARD_CAP_USD)",
-    )
-    p_submit.add_argument(
-        "--backend",
-        default=None,
-        choices=["opencode", "claude_cli"],
-        help="the execution backend (pass-through; the orchestrator default is auto-routing)",
-    )
-    p_submit.add_argument(
-        "--thinking-effort", default=None, help="the thinking effort level (pass-through)"
-    )
-    p_submit.add_argument(
-        "--thinking-budget-tokens",
-        type=int,
-        default=None,
-        help="the thinking token budget (pass-through)",
-    )
-    p_submit.add_argument(
-        "--output-token-limit", type=int, default=None, help="the output token limit (pass-through)"
-    )
-    p_submit.add_argument(
-        "--timeout-seconds",
-        type=int,
-        default=None,
-        help="the per-phase timeout in seconds (pass-through)",
-    )
-    p_submit.add_argument(
-        "--no-commit", action="store_true", help="run phases without runner commits (pass-through)"
-    )
-    # The AIO binding identity (Unit D). The tool derives these from the NATIVE context
-    # (ctx.sessionID / ctx.agent) plus the durable binding read — never from model-supplied
-    # fields. Presence of --aio-session-id marks the submit as the AIO actor; the orchestrator
-    # and the broker then resolve + validate the binding by identity before any launch.
-    p_submit.add_argument(
-        "--aio-session-id",
-        default=None,
-        help="the native opencode session id the AIO submit runs as (presence marks the AIO actor)",
-    )
-    p_submit.add_argument(
-        "--aio-agent", default=None, help="the resolved native agent (must match the binding)"
-    )
-    p_submit.add_argument(
-        "--binding-id",
-        default=None,
-        help="the durable AIO binding record id (validated against the store)",
-    )
-    p_submit.add_argument(
-        "--task-revision",
-        type=int,
-        default=None,
-        help="the binding's AUTHORIZATION epoch (stale task definitions are "
-        "refused; routine progress recording never advances it)",
-    )
-    p_submit.add_argument(
-        "--binding-context-version",
-        type=int,
-        default=None,
-        help="the binding's context version at gate-read time: the optimistic "
-        "guard for the optional task-state recording (a stale session's "
-        "recording is refused)",
-    )
-    p_submit.add_argument(
-        "--request-key",
-        default=None,
-        help="a caller-stable request key: a retry with the SAME key "
-        "reconciles to the existing job instead of minting a second one "
-        "(retain the key before sending; reuse it after an ambiguous or "
-        "lost submit response). Reconciliation compares the FULL "
-        "execution-relevant fingerprint — a changed request refuses.",
-    )
-    p_submit.add_argument(
-        "--retry-safe",
-        action="store_true",
-        help="derive the request key from the submission's execution-"
-        "relevant inputs (the ordinary tool path sets this when the "
-        "caller supplied no explicit key): an identical retry "
-        "reconciles automatically; an explicit --request-key wins",
-    )
+    sub.add_parser("submit", help="retired: no workflow launch", description=SUBMIT_RETIRED)
 
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--json", action="store_true", help="status: emit JSON only")
 
-    args = parser.parse_args(argv)
+    # Recognize old submit invocations without keeping a second, obsolete launch schema.
+    # The connection loop retries indefinitely, so this refusal must come before it.
+    args, unknown = parser.parse_known_args(argv)
+    if args.command == "submit":
+        print(SUBMIT_RETIRED, file=sys.stderr)
+        return 2
+    if unknown:
+        parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     client = _connect()
 
     if args.command == "watch":
@@ -1638,14 +1436,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"size={item['size_bytes'] / 1e6:.0f} MB"
                 )
         return 0
-
-    if args.command == "submit":
-        print(
-            "Docker workflow launch is retired. Run scripts/run_workflow.py on the host "
-            "in a worktree. This command no longer submits to compose.",
-            file=sys.stderr,
-        )
-        return 2
 
     parser.error(f"unknown command: {args.command}")
     return 2

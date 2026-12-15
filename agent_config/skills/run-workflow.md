@@ -98,7 +98,7 @@ p1/p2):
                               (workflow-v1 compiles via workflows/compile_workflow.py; a
                               refusal surfaces before any run state exists)
 --goal TEXT                   required — feature/task prompt, substituted for {goal}
---model PROVIDER/MODEL        required — e.g. deepseek/deepseek-v4-pro
+--model PROVIDER/MODEL        required — e.g. deepseek/deepseek-flash
 --workdir PATH                required — git worktree to run in
 --backend opencode|claude_cli default: auto-detected from --model
 --thinking-effort STR         default: "high"
@@ -109,18 +109,9 @@ p1/p2):
                               step for MIN minutes is SIGTERM'd and fails STALLED + evidence.
                               Default FINOPS_PHASE_WATCHDOG_MIN env, else 20; 0 disables.
 --no-commit                   flag — do not commit after each phase
---resume                      flag — resume the run named by --parent-run-id (the fleet
-                              continuation path): the selected parent's OWN ledger is the
-                              completion input; a reached checkpoint is validated first and
-                              is skipped only with a valid approval. WITHOUT --parent-run-id
-                              (a direct in-process run) the legacy inference applies: skip
-                              phases with an existing "[workflow] <phase>" commit, else the
-                              derived spec index's ok phases. Never use the inference for a
-                              fleet continuation.
---parent-run-id RUN_ID        the control-db run id this resume CONTINUES — required for the
-                              fleet path; the composition root verifies the lineage
-                              (unknown / foreign / non-continuable ids refuse before any run
-                              row exists).
+--resume                      continue only with an explicit --parent-run-id (see below)
+--parent-run-id RUN_ID        selected control-db parent; unknown, foreign or non-continuable
+                              ids refuse before any run row exists
 --signals PATH                optional — JSON signals override {model: {field: value}}
 --cap-snapshot                CAP I4 — compile + best-effort record a route_next_job/v1
                               ControlContext snapshot beside every routing decision (read-only
@@ -141,30 +132,18 @@ p1/p2):
                               (CLI > FINOPS_NEO4J_URI > FINOPS_NEO4J_URL). Only consulted
                               with --change-analysis; a missing/unreachable graph degrades to
                               delta-only facts with graph_status (unavailable) — never a crash.
---orchestrator                run each agent phase as a SIBLING cell container with its scope
-                              config (scripts/fleet/spawn_wrapper.py) instead of in-process.
-                              OPT-IN at the CLI; in the FLEET this mode is reached by
-                              SUBMITTING (see Ordering step 3) — never by composing the
-                              container by hand. The containerized orchestrator emits each
-                              launch as a TYPED request over the unix-socket seam to the
-                              HOST-side launch broker (the docker socket's only home; the
-                              broker performs the docker call). No container mounts the
-                              docker socket. A phase whose scope fails validation refuses
-                              BEFORE the request is emitted.
---only-phase NAME             run a SINGLE phase only — the sibling-cell entrypoint that
-                              --orchestrator mode spawns per phase; the spec's phase list is
-                              filtered to this name before the run.
+--orchestrator                internal container executor flag, NOT a workflow submission route
+--only-phase NAME             internal sibling-cell entry point for a single phase
 ```
 
 `--spec`/`--goal`/`--model`/`--workdir` are **required, no positional fallback** — unlike
 `run.py`'s config, which is a bare positional (see the `instrument` skill).
 
+Example for explicitly authorized host work, after the preconditions below:
+
 ```bash
-python3 scripts/run_workflow.py \
-  --spec workflows/research/routing_kb_more_itertools.yaml \
-  --goal "Add rate limiting to the API" \
-  --model deepseek/deepseek-v4-pro \
-  --workdir /tmp/wf_abc123 \
+agentic-dynamics workflow run \
+  --spec "$SPEC" --goal "$GOAL" --model "$MODEL" --workdir "$WORKTREE" \
   --thinking-effort high --timeout 1800
 ```
 
@@ -213,36 +192,30 @@ The world-model loop's phases communicate through FIXED-PATH notes (`notes/world
 
 1. (Optional, fast-fail) Run the `compile_experiment` `validate` snippet against the spec. Fix
    any `requires` gap (instrument the missing information) before proceeding.
-2. Create/choose a git worktree at `--workdir`.
-3. **Default execution path: SUBMIT through the fleet — never compose by hand.** The AIO
-   submits a spec workflow with the `run_workflow` tool (`orchestrator: false` — the host default; pass true only to opt into Docker)
-   or `scripts/fleet/fleet_manager.py submit`. The submit carries the spec's sha256
-   (`--spec-sha256`), the continuation identity (`--resume --parent-run-id`), and the
-   admission settings (`--admission-required`, `--campaign-budget-usd`,
-   `--campaign-concurrency`, `--reserve-usd`, `--hard-cap-usd`). The HOST-side launch broker
-   owns `docker compose`: it validates the request and performs the launch — no in-container
-   code calls docker, and a manual `docker compose run` is never the fleet path (it drops the
-   identity and admission fields — the first-launch "gate disarmed" defect).
-   No container mounts the docker socket: the orchestrator emits each launch as a typed
-   request over the host broker's unix-socket seam, and the broker (the docker socket's only
-   home, the ONLY Docker API caller) performs the docker call. Each phase then   spawns as a validated sibling cell (scope ∈ the vocabulary, phase-authorized, mount
-   contract, network, write flags — all checked BEFORE the typed launch request is emitted).
-   The fleet runs one orchestrator at a time: a submission while one runs QUEUES on the same
-   isolation path — occupancy means waiting, never a different execution shape, and never
-   starting a second orchestrator by hand.
-4. In-process (`python3 scripts/run_workflow.py` without `--orchestrator`) is a **separate,
-   explicitly requested mode** for trivial deterministic runs (e.g. a lab execution) —
-   never the default and never the fallback for a busy fleet. In-process phases are
-   documented scopes, not enforced ones.
+2. **Check authority and execution requirements.** Docker workflow launch is retired:
+   `orchestrator: true` and `scripts/fleet/fleet_manager.py submit` refuse. Host scope is
+   documented, not container-enforced. If isolation, durable delivery or automatic retry
+   reconciliation is required, stop and record the blocker. Never substitute manual compose.
+3. **Before paid work** verify the runner's admission environment, authorized caps and
+   required reservations. No lease, no spend. The tool inherits its environment; it rejects
+   fleet-only inputs (`request_key`, `admission_required`, `campaign_budget_usd`,
+   `campaign_concurrency`, `admission_reserve_usd`, `admission_hard_cap_usd`). A refusal
+   is not permission to drop a required constraint or raise a cap.
+4. For authorized host work, provide a git worktree explicitly. The `run_workflow` tool
+   defaults to `orchestrator: false`. It checks the native coordinator binding, hashes
+   the spec and invokes the runner directly. Binding and digest metadata describe preflight,
+   not a queued job or a broker receipt. Check the control packet for the run row and the
+   ledger for the result. Exit zero alone is not success. Reconcile any ambiguous outcome
+   before retrying; never infer a running job from a tool call.
 5. Each phase commits to the worktree (`"[workflow] <phase>"`) unless `--no-commit` is set.
-6. **Continue a stopped run EXPLICITLY.** Submit with `--resume --parent-run-id <run-id>`: the
+6. **Continue a stopped run EXPLICITLY.** Use `--resume --parent-run-id <run-id>`: the
    selected parent's OWN ledger is the completion input (never git history), a reached
    checkpoint is validated before it may be skipped (it is not re-run just to stop again),
    and an unapproved checkpoint refuses the resume with zero dispatch. The approval artifact
    is prepared with `scripts/approve_workflow.py` (`--run-id --gate-id --candidate-sha
    --spec --phase --operator --reason --workdir`; `--dry-run` first) and committed AFTER the
-   checkpoint commit. A plain `--resume` without `--parent-run-id` is the legacy in-process
-   inference only — never a fleet continuation.
+   checkpoint commit. The tool requires `resume: true` and `parent_run_id` together. Do not
+   rely on the direct CLI's legacy inference from history.
 7. After the run, `python scripts/spec_status.py` refreshes the spec lifecycle index
    (best-effort, `run_workflow.py` also refreshes it at the end of every run).
 
@@ -252,13 +225,10 @@ The world-model loop's phases communicate through FIXED-PATH notes (`notes/world
   it; none exists.
 - Don't add `--config` to `run_workflow.py` — its spec argument is `--spec`, not shared naming
   with `run.py`'s positional config.
-- Don't invent flags for the runner hardening — the watchdog (`--phase-watchdog-min`), cap
-  hooks (`--cap-snapshot`/`--cap-shadow`), and the orchestrator (`--orchestrator`/`--only-phase`)
-  are the only CLI knobs; the deploy gate, commit-prefix, relabel, and checkpoint gates are
-  **spec markers**, not flags.
-- Never hand-run `docker compose` for a workflow run — the fleet path is a SUBMIT through the
-  `run_workflow` tool or `scripts/fleet/fleet_manager.py submit`, and the host launch broker
-  owns the compose call.
+- The deploy, commit-prefix, relabel and checkpoint gates are **spec markers**, not flags.
+- The broker boundary still applies to internal fleet infrastructure. Never hand-run
+  `docker compose` for a workflow. No container mounts the docker socket. Validated typed
+  requests travel over the host broker's unix-socket seam; only the broker calls Docker.
 - A spec whose control-rule `requires` aren't yet produced by a measurement rule in the ledger
   fails `validate_rules` — instrument that information first (see `agent_config/mental-model.md`'s
   load-bearing rule), don't work around the gate.

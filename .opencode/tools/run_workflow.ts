@@ -1,22 +1,11 @@
 import { tool } from "@opencode-ai/plugin"
 
-/**
- * The AIO identity flags for a durable submit.
- *
- * PURE and exported for the argv-level regression: the identity comes from the NATIVE tool
- * context (`ctx.sessionID` / `ctx.agent`) plus a durable binding read — never from a
- * model-supplied arg. The backend re-resolves the binding independently before any launch;
- * this helper only refuses early when the tool itself cannot supply a bound identity.
- */
 export const AIO_AGENT = "aio-control"
-
 export type CommandResult = { stdout: string; stderr: string; exitCode: number }
-export type CommandRunner = (args: string[], cwd: string, stdin?: string) => Promise<CommandResult>
+export type CommandRunner = (args: string[], cwd: string) => Promise<CommandResult>
 
-async function defaultCommandRunner(args: string[], cwd: string, stdin?: string): Promise<CommandResult> {
-  const proc = Bun.spawn(args, { cwd, stdout: "pipe", stderr: "pipe", stdin: "pipe" })
-  if (stdin !== undefined) proc.stdin.write(stdin)
-  proc.stdin.end()
+async function defaultCommandRunner(args: string[], cwd: string): Promise<CommandResult> {
+  const proc = Bun.spawn(args, { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" })
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -27,131 +16,97 @@ async function defaultCommandRunner(args: string[], cwd: string, stdin?: string)
 
 let commandRunner: CommandRunner = defaultCommandRunner
 
-/** Test seam: drive the tool's REAL entry point with an injected shell. */
+/** Test seam: drive the tool's real entry point without launching anything. */
 export function setCommandRunner(runner: CommandRunner | null): void {
   commandRunner = runner ?? defaultCommandRunner
 }
 
-/** Parse one ``session_open.py --binding`` stdout and gate it (malformed output refuses). */
-export function toolBindingGate(
-  agent: string,
-  sessionID: string,
-  bindingStdout: string,
-): { flags: string[]; refuse: string } {
-  let report: Record<string, unknown> | null = null
-  try {
-    const parsed = JSON.parse(String(bindingStdout ?? "").trim())
-    report = parsed && typeof parsed === "object" ? parsed : null
-  } catch {
-    report = null
-  }
-  return aioSubmitFlags(sessionID, agent, report)
-}
-
-/** Whether the RESOLVED native agent is the AIO coordinator (never a model-supplied field). */
 export function isAioAgent(agent: string): boolean {
-  return String(agent ?? "").trim() === AIO_AGENT
+  return agent?.trim() === AIO_AGENT
 }
 
-export function aioSubmitFlags(
-  nativeSessionID: string,
-  agent: string,
-  bindingReport: {
-    status?: unknown
-    knowledge_id?: unknown
-    authorization_id?: unknown
-    authorization_version?: unknown
-    binding?: {
-      context_version?: unknown
-      project?: unknown
-      task_identity?: unknown
-      authorization_id?: unknown
-      authorization_version?: unknown
-    } | null
-  } | null,
-): { flags: string[]; refuse: string } {
-  // The binding gate applies to the AIO actor. A worker / specialized profile keeps the
-  // existing authority contract and is never asked to impersonate the coordinator
-  // (reviewer finding: an unconditional check refused legitimate Build calls).
-  if (!isAioAgent(agent)) {
-    return { flags: [], refuse: "" }
+type Identity = {
+  native_session_id: string
+  agent: string
+  binding_id: string
+  task_revision: number
+  context_version: number
+  task_identity: string | null
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+/** Read only native context and session_open output. Never take identity from tool args. */
+export function toolBindingGate(
+  agent: string, sessionID: string, stdout: string,
+): { identity: Identity | null; refuse: string } {
+  if (!isAioAgent(agent)) return { identity: null, refuse: "" }
+  const id = sessionID?.trim()
+  if (!id) return { identity: null, refuse: "Missing native session identity." }
+
+  let report: unknown
+  try {
+    report = JSON.parse(stdout)
+  } catch {
+    return { identity: null, refuse: "Unreadable AIO binding report." }
   }
-  const sessionID = String(nativeSessionID ?? "").trim()
-  if (!sessionID) {
-    return {
-      flags: [],
-      refuse:
-        "no native session identity in the tool context — refusing to submit unbound " +
-        "(the durable path requires a bound AIO session)",
-    }
+  if (!record(report) || report.status !== "found" || !record(report.binding)) {
+    return { identity: null, refuse: `No durable AIO binding for ${id}.` }
   }
-  if (!bindingReport || bindingReport.status !== "found") {
-    const status = bindingReport?.status ?? "unreadable"
-    return {
-      flags: [],
-      refuse:
-        `no durable AIO binding for session ${sessionID} (status ${status}) — the plugin ` +
-        "binds the session on its first substantive message; refusing to submit unbound.",
-    }
+  const binding = report.binding
+  if ((report.native_session_id !== undefined && report.native_session_id !== id) ||
+      (binding.native_session_id !== undefined && binding.native_session_id !== id) ||
+      (binding.resolved_agent !== undefined && binding.resolved_agent !== AIO_AGENT)) {
+    return { identity: null, refuse: "AIO binding does not match the native session and agent." }
   }
-  // THE AUTHORIZATION IDENTITY (round-9): the exec gate checks the binding's stable
-  // authorization id + epoch — never the content-addressed knowledge_id / context_version,
-  // which every update changes (routine progress recording must not invalidate the queued
-  // command it accompanies). A task-definition change advances the epoch and refuses stale
-  // commands at the gate. The context version rides only for the recording write's own
-  // optimistic guard.
-  const bindingPayload = bindingReport.binding ?? {}
-  const contextVersion = Number(bindingPayload.context_version ?? 0)
-  const bindingID =
-    String(bindingReport.authorization_id ?? bindingPayload.authorization_id ?? "").trim() ||
-    String(bindingReport.knowledge_id ?? "").trim() // fallback for an older report shape
-  const revision = Number(
-    bindingReport.authorization_version ?? bindingPayload.authorization_version ?? contextVersion,
-  )
-  if (!bindingID || !Number.isInteger(revision) || revision < 1) {
-    return {
-      flags: [],
-      refuse:
-        `the AIO binding for session ${sessionID} carries no authorization identity/epoch — ` +
-        "refusing to submit unbound.",
-    }
+
+  // Only a legacy report lacks BOTH authorization fields. Never repair half an
+  // authorization identity with progress metadata from a different epoch.
+  const legacy = !("authorization_id" in report || "authorization_version" in report ||
+    "authorization_id" in binding || "authorization_version" in binding)
+  const context = binding.context_version
+  const auth = legacy ? report.knowledge_id : report.authorization_id ?? binding.authorization_id
+  const revision = legacy ? context : report.authorization_version ?? binding.authorization_version
+  if (typeof auth !== "string" || !auth.trim() ||
+      typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1 ||
+      typeof context !== "number" || !Number.isSafeInteger(context) || context < 1) {
+    return { identity: null, refuse: "Invalid AIO binding identity or revision." }
   }
-  // The project association is NOT a tool flag (reviewer repair: the manager's parser never
-  // accepted --project, and a tool-emitted flag the CLI rejects is a broken connection). The
-  // backend resolves the project from the durable binding and validates it against the
-  // submitted spec/worktree — the flag would be redundant and unparseable.
-  const flags = [
-    "--aio-session-id", sessionID,
-    "--aio-agent", String(agent ?? ""),
-    "--binding-id", bindingID,
-    "--task-revision", String(revision),
-    // The CONTEXT version is not authorization: it is the optimistic guard the recording
-    // write uses (a stale session still cannot advance newer task state).
-    "--binding-context-version", String(Number.isInteger(contextVersion) ? contextVersion : 0),
-  ]
-  // The LOGICAL TASK identity scopes the retry-safe request key (reviewer finding,
-  // 2026-09-16): the same inputs from a different task/session are a different logical
-  // submission — never the first task's job. An explicit task identity (not the per-session
-  // fallback) also survives session changes: a new session attached to the same task derives
-  // the same key.
-  const taskIdentity = String(bindingReport.binding?.task_identity ?? "").trim()
-  if (taskIdentity) flags.push("--task-identity", taskIdentity)
-  return { flags, refuse: "" }
+  return {
+    identity: {
+      native_session_id: id, agent: AIO_AGENT, binding_id: auth.trim(),
+      task_revision: revision, context_version: context,
+      task_identity: typeof binding.task_identity === "string" ? binding.task_identity.trim() || null : null,
+    },
+    refuse: "",
+  }
+}
+
+// Keep these in the input schema so a client cannot silently strip an old
+// idempotency or financial constraint and then launch an unconstrained job.
+const unsupported = "Unsupported on the host. Supplying this option refuses the run."
+const fleetOnly = {
+  request_key: tool.schema.string().optional().describe(unsupported),
+  admission_required: tool.schema.boolean().optional().describe(unsupported),
+  campaign_budget_usd: tool.schema.number().optional().describe(unsupported),
+  campaign_concurrency: tool.schema.number().optional().describe(unsupported),
+  admission_reserve_usd: tool.schema.number().optional().describe(unsupported),
+  admission_hard_cap_usd: tool.schema.number().optional().describe(unsupported),
+}
+
+function refuse(output: string, execution_mode = "host") {
+  return { output, metadata: { exit_code: 2, execution_mode } }
 }
 
 export default tool({
-  description:
-    "Run an agent_task workflow against a goal inside a git worktree. The DEFAULT is the host path: one process, python3 scripts/run_workflow.py, in the given worktree. It hashes the spec before launch and forwards resume, parent-run-id, and the process admission environment. orchestrator=true is the explicit Docker fleet path, not the accidental one.",
+  description: "Run an authorized workflow on the host in an explicit git worktree. No fleet queue, automatic retries or container isolation. Paid work requires admission through the runner's environment.",
   args: {
-    spec: tool.schema.string().describe("Path to an ExperimentSpec OR a workflow-v1 YAML"),
+    spec: tool.schema.string().describe("Path to an ExperimentSpec or workflow-v1 YAML"),
     goal: tool.schema.string().describe("Feature/task prompt (substituted for {goal})"),
     model: tool.schema.string().describe("provider/model id"),
-    workdir: tool.schema.string().optional().describe(
-      "Git worktree path to run in. OMITTED on the durable path, the fleet preparation path selects/creates the workspace (deterministic name, reused across an identical retry; a continuation reuses the parent run's workdir). In-process runs still need an explicit workdir.",
-    ),
-    request_key: tool.schema.string().optional().describe(
-      "Optional EXPLICIT request key. Omitted (the ordinary case), the fleet derives a stable key from the submission's execution-relevant inputs before sending — an identical retry after an ambiguous or lost response reconciles to the existing job automatically. Pass an explicit NEW key to force an independent run of identical inputs.",
-    ),
+    workdir: tool.schema.string().optional().describe("Required host git worktree path; never created automatically."),
     backend: tool.schema.enum(["opencode", "claude_cli"]).optional().describe("Default: auto"),
     thinking_effort: tool.schema.string().optional().default("high"),
     thinking_budget_tokens: tool.schema.number().optional().default(0),
@@ -159,116 +114,65 @@ export default tool({
     timeout_min: tool.schema.number().optional().default(30).describe("Per-phase timeout in minutes"),
     no_commit: tool.schema.boolean().optional().default(false),
     resume: tool.schema.boolean().optional().default(false),
-    parent_run_id: tool.schema.string().optional().describe(
-      "The control-db run id this submission CONTINUES (required when resuming a paused run; the run's own composition root verifies the lineage).",
-    ),
-    admission_required: tool.schema.boolean().optional().describe(
-      "Arm the admission gate for the run (FINOPS_ADMISSION_REQUIRED=1 in the orchestrator container). Default: follow the AIO's own environment.",
-    ),
-    campaign_budget_usd: tool.schema.number().optional().describe(
-      "The campaign budget ceiling the run applies to the lease registry (distinct from any daily real-cash allowance).",
-    ),
-    campaign_concurrency: tool.schema.number().optional().describe(
-      "The campaign concurrency cap the run applies to the lease registry.",
-    ),
-    admission_reserve_usd: tool.schema.number().optional().describe(
-      "Per-phase dollar reservation for per-token models (the armed gate denies without a stated reserve).",
-    ),
-    admission_hard_cap_usd: tool.schema.number().optional().describe(
-      "Per-lease dollar ceiling for per-token models.",
-    ),
-    orchestrator: tool.schema.boolean().optional().default(false).describe(
-      "Docker fleet submit. Default false: run on the host in the worktree. Pass true only to opt into compose.",
-    ),
+    parent_run_id: tool.schema.string().optional().describe("Together with resume=true, continue this specific run."),
+    orchestrator: tool.schema.boolean().optional().default(false).describe("True refuses: Docker workflow launch is retired."),
+    ...fleetOnly,
   },
   async execute(args, ctx) {
-    // The AIO boundary applies to EVERY execution mode (reviewer finding: with the plugin
-    // absent, orchestrator=false was an unbound escape into run_workflow.py). The gate runs
-    // first; the native identity comes from the tool context. Non-AIO sessions skip it and
-    // keep the existing authority contract.
-    let aioFlags: string[] = []
-    // The AIO session capacity report is ADVISORY (2026-09-16 policy): the gate measures it
-    // so the result can carry it, and it never contributes to a refusal.
-    let aioCapacity: Record<string, unknown> | null = null
-    if (isAioAgent(String(ctx.agent ?? ""))) {
-      const bindingRead = await commandRunner(
-        ["python3", "scripts/session_open.py", "--binding",
-         "--native-session-id", String(ctx.sessionID ?? ""), "--json"],
-        ctx.directory,
-      )
-      const aio = toolBindingGate(
-        String(ctx.agent ?? ""), String(ctx.sessionID ?? ""), bindingRead.stdout,
-      )
-      if (aio.refuse) {
-        return {
-          output: aio.refuse,
-          metadata: {
-            exit_code: 2,
-            aio_session_id: String(ctx.sessionID ?? ""),
-            execution_mode: args.orchestrator ? "durable" : "in-process",
-          },
-        }
-      }
-      aioFlags = aio.flags
+    if (args.orchestrator) return refuse("Docker workflow launch is retired. No job was queued.", "retired")
+    const invalid = (Object.keys(fleetOnly) as (keyof typeof fleetOnly)[])
+      .filter(key => args[key] !== undefined)
+    if (invalid.length) {
+      return refuse(`Host execution cannot honor ${invalid.join(", ")}. Verify required guarantees before proceeding.`)
+    }
+    if (!args.workdir?.trim()) return refuse("Host runs need an explicit workdir.")
+    const parent = args.parent_run_id?.trim()
+    if (args.resume ? !parent : args.parent_run_id !== undefined) {
+      return refuse("A continuation requires resume=true and a non-empty parent_run_id together.")
     }
 
-    if (!args.orchestrator) {
-      if (!String(args.workdir ?? "").trim()) {
-        // The workspace preparation path applies to DURABLE submits (the composition root
-        // resolves the workspace before the launch); an in-process run executes directly in
-        // the given worktree and still needs it explicitly.
-        return {
-          output:
-            "host runs need an explicit workdir — pass orchestrator=true only to opt into Docker.",
-          metadata: { exit_code: 2, execution_mode: "in-process" },
-        }
-      }
-      const digest = await commandRunner(
-        ["python3", "-c",
-         "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())",
-         args.spec],
-        ctx.directory,
-      )
-      const specSha = digest.stdout.trim()
-      if (specSha.length !== 64) {
-        return {
-          output: `spec identity unavailable for ${args.spec} (got "${specSha}") — refusing to run without the source digest`,
-          metadata: { exit_code: 2, execution_mode: "host" },
-        }
-      }
-      // Host path. One process reads the file it just hashed. Docker is not involved.
-      const flags: string[] = [
-        "--spec", args.spec,
-        "--goal", args.goal,
-        "--model", args.model,
-        "--workdir", args.workdir,
-        "--thinking-effort", args.thinking_effort,
-        "--thinking-budget-tokens", String(args.thinking_budget_tokens),
-        "--output-token-limit", String(args.output_token_limit),
-        "--timeout", String(args.timeout_min * 60),
-      ]
-      if (args.backend) flags.push("--backend", args.backend)
-      if (args.no_commit) flags.push("--no-commit")
-      if (args.resume) flags.push("--resume")
-      if (args.parent_run_id) flags.push("--parent-run-id", args.parent_run_id)
-      const result = await commandRunner(["python3", "scripts/run_workflow.py", ...flags], ctx.directory)
-      const output = result.stdout.trim()
-      const err = result.stderr.trim()
-      if (result.exitCode !== 0) {
-        return { output: output || err || `run_workflow failed (exit ${result.exitCode})`, metadata: { exit_code: result.exitCode } }
-      }
-      return {
-        output: output || `Workflow completed for goal "${args.goal}"`,
-        metadata: { spec: args.spec, spec_sha256: specSha, model: args.model, workdir: args.workdir, resume: args.resume, parent_run_id: args.parent_run_id ?? "", execution_mode: "host", aio_capacity: aioCapacity, timestamp: new Date().toISOString() },
-      }
+    let aio: Identity | null = null
+    if (isAioAgent(ctx.agent)) {
+      if (!ctx.sessionID?.trim()) return refuse("Missing native session identity.")
+      const read = await commandRunner([
+        "python3", "scripts/session_open.py", "--binding", "--native-session-id", ctx.sessionID, "--json",
+      ], ctx.directory)
+      if (read.exitCode !== 0) return refuse(`AIO binding read failed (exit ${read.exitCode}).`)
+      const gate = toolBindingGate(ctx.agent, ctx.sessionID, read.stdout)
+      if (gate.refuse) return refuse(gate.refuse)
+      aio = gate.identity
     }
 
+    // This is a preflight observation, not an assertion of broker-verified identity.
+    const digest = await commandRunner([
+      "python3", "-c", "import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())", args.spec,
+    ], ctx.directory)
+    const specSha = digest.stdout.trim()
+    if (digest.exitCode !== 0 || !/^[a-f0-9]{64}$/.test(specSha)) {
+      return refuse(`spec identity unavailable for ${args.spec}; refusing to run without the source digest.`)
+    }
+    const flags = [
+      "--spec", args.spec, "--goal", args.goal, "--model", args.model, "--workdir", args.workdir,
+      "--thinking-effort", args.thinking_effort,
+      "--thinking-budget-tokens", String(args.thinking_budget_tokens),
+      "--output-token-limit", String(args.output_token_limit),
+      "--timeout", String(args.timeout_min * 60),
+    ]
+    if (args.backend) flags.push("--backend", args.backend)
+    if (args.no_commit) flags.push("--no-commit")
+    if (parent) flags.push("--resume", "--parent-run-id", parent)
+    const result = await commandRunner(["python3", "scripts/run_workflow.py", ...flags], ctx.directory)
+    const output = result.stdout.trim()
+    const error = result.stderr.trim()
     return {
-      output:
-        "Docker workflow launch is retired. Omit orchestrator, or pass orchestrator=false, " +
-        "and run on the host in a worktree. Neo4j, Redis, and Sonar are unchanged.",
-      metadata: { exit_code: 2, execution_mode: "retired" },
+      output: result.exitCode === 0
+        ? output || "Workflow outcome unknown: no runner output. Check the control packet before any retry."
+        : [output, error].filter(Boolean).join("\n") || `run_workflow failed (exit ${result.exitCode})`,
+      metadata: {
+        exit_code: result.exitCode, execution_mode: "host", spec: args.spec, spec_sha256: specSha,
+        model: args.model, workdir: args.workdir, resume: args.resume, parent_run_id: parent ?? "",
+        aio, timestamp: new Date().toISOString(),
+      },
     }
-
   },
 })

@@ -14,6 +14,7 @@ firebase-debug.log
 
 # Runtime logs (worker output, plan controller, experiment runs)
 experiments/results/stories/logs/
+/run.log
 
 # Backfill backups
 .backfill_backup/

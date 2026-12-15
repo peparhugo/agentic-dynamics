@@ -115,6 +115,21 @@ def test_attention_is_a_projection_of_the_packet(tmp_path):
     assert snapshot["projection_lag"] == packet["projection_lag"]
 
 
+def test_routine_running_run_is_not_a_decision_owed(tmp_path):
+    """A cancellable running row is inspect/not-attention, not a pending cancel decision."""
+    with _db(tmp_path) as db:
+        run = db.create_run(
+            spec_name="flow", model="m", state=RunState.RUNNING, reason="start",
+            candidate_sha="d" * 40,
+        )
+        snapshot = operational_snapshot(db, repo_head_sha="c" * 40, heartbeats={}, now=_NOW)
+
+    assert run.run_id not in {row["run_id"] for row in snapshot["decisions"]}
+    active = next(row for row in snapshot["active_runs"] if row["run_id"] == run.run_id)
+    assert active["decision.eligibility"] == "inspect"
+    assert active["attention.state"] == "none"
+
+
 def test_unbound_promotable_is_a_cancel_with_no_candidate(tmp_path):
     """The live defect, as the room must show it: listed, not a promote, words not a blank."""
     with _db(tmp_path) as db:
@@ -135,6 +150,8 @@ def test_unbound_promotable_is_a_cancel_with_no_candidate(tmp_path):
     assert rows[0]["candidate"] == "no candidate"
     assert rows[0]["spec_name"] == "flow"
     assert snapshot["summary"]["decisions_owed"]["value"] == 1
+    active = next(row for row in snapshot["active_runs"] if row["run_id"] == run.run_id)
+    assert active["decision.eligibility"] == "cancel"
 
 
 def test_absent_data_stays_absent_and_degraded_is_named(tmp_path):

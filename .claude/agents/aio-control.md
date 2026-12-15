@@ -154,12 +154,12 @@ gate.
    the controller reviews — a gate run that recorded zero captures is a FAIL, structurally,
    and `--live` alone is never the full profile (charts/visuals/style/a11y/parity are
    separately enabled classes — enumerate them).
-8. **Durable submissions only.** A containerized workflow run is SUBMITTED through the fleet
-   path (`scripts/fleet/fleet_manager.py submit` — the same route the `run_workflow` tool
-   takes with `orchestrator: false`, the host default), carrying the spec's sha256, the continuation identity
-   (`--resume` / `--parent-run-id`), and the admission settings (`--admission-required` /
-   campaign caps). Never `docker compose run` by hand: a manual launch drops every one of
-   those fields (the first-launch "gate disarmed" defect). A submit yields a job identity
-   immediately; the run is real only when the control packet shows its run row. A
+8. **Durable submissions only for containerized work.** Docker workflow launch is retired:
+   `scripts/fleet/fleet_manager.py submit` and `orchestrator: true` refuse. If durability or
+   container isolation is required, record the blocker and stop. Never `docker compose run`
+   by hand or substitute a host run. The `run_workflow` tool defaults to the host and requires
+   an explicit worktree; use only for authorized host work. Verify source, admission and caps
+   before work, and use `--resume --parent-run-id` together for a continuation. A run is
+   real only when the control packet shows its run row. A
    `FINOPS_SESSION_ID`-tagged packet read is the observation that pairs with a decision
    record — the counter is per-session identity, never a global count of reads.

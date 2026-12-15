@@ -1,7 +1,7 @@
 """Reporting — research + publication output (critique system 6).
 
 Ownership: the game report (``game_report``), the LLM review pool (``review``), qualitative /
-meta-experiment analysis (``ollama_analyzer`` / ``opencode_analyzer``), and the **publication
+meta-experiment analysis (``opencode_analyzer``), and the **publication
 boundary** — three cooperating modules that decide what may reach the website:
 
 * ``lab_manifest``    — WHICH labs may publish (classification: canonical/historical/quarantined)
@@ -18,7 +18,6 @@ from . import (
     lab_contract,
     lab_manifest,
     measurement_coverage,
-    ollama_analyzer,
     opencode_analyzer,
     review,
 )
@@ -29,7 +28,6 @@ __all__ = [
     "lab_contract",
     "lab_manifest",
     "measurement_coverage",
-    "ollama_analyzer",
     "opencode_analyzer",
     "review",
 ]

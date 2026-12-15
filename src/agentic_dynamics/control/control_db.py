@@ -1583,13 +1583,15 @@ class ControlDB:
         prose. p4 renders it; the database owns it, because only the database sees every
         transition.
 
-        The epoch's meaning (control_db_evidence e4): **any durable state change, run-level or
-        phase-level**. Run-level changes are the run-state transitions (:meth:`transition_run`,
-        :meth:`create_run`'s creation edge); phase-level changes are a step attempt's *start*
-        and *end* (:meth:`start_attempt`/:meth:`finish_attempt` — a phase moving into flight and
-        then recording its outcome are both facts a turn-to-turn diff must see). A *heartbeat*
-        is deliberately neither — :meth:`record_run_heartbeat` never bumps, because a beat every
-        few seconds is not a state change and must not read as one.
+        The epoch's meaning (control_db_evidence e4): **any durable state change, run-level,
+        phase-level, or decision-level**. Run-level changes are the run-state transitions
+        (:meth:`transition_run`, :meth:`create_run`'s creation edge); phase-level changes are a
+        step attempt's *start* and *end* (:meth:`start_attempt`/:meth:`finish_attempt` — a phase
+        moving into flight and then recording its outcome are both facts a turn-to-turn diff
+        must see). Gate results, approvals, command-journal entries, and promotions are likewise
+        durable changes the packet consumes, so they bump too. A *heartbeat* is deliberately
+        excluded — :meth:`record_run_heartbeat` never bumps, because a beat every few seconds
+        is not a state change and must not read as one.
         """
         self._conn.execute(
             "UPDATE control_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) "
@@ -2135,6 +2137,7 @@ class ControlDB:
                 (gid, run_id, step, decision.value, payload, executor, sha,
                  started_at, ended_at or _now()),
             )
+            self._bump_epoch()
         record = self.get_gate_result(gid)
         assert record is not None
         return record
@@ -2212,6 +2215,7 @@ class ControlDB:
                 (aid, run_id, gate_id, sha, who, decided_at or _now(), artifact_path,
                  purpose, decision_json),
             )
+            self._bump_epoch()
         rows = [a for a in self.approvals(run_id) if a.approval_id == aid]
         return rows[0]
 
@@ -2294,6 +2298,7 @@ class ControlDB:
                  target_id, idempotency_key, json.dumps(dict(detail or {}), sort_keys=True),
                  stamp, stamp),
             )
+            self._bump_epoch()
         return self.command(cid)
 
     def command(self, command_id: str) -> CommandRecord:
@@ -2327,6 +2332,7 @@ class ControlDB:
                 "WHERE command_id = ?",
                 (state, json.dumps(dict(receipt or {}), sort_keys=True), now or _now(), command_id),
             )
+            self._bump_epoch()
         return self.command(command_id)
 
     def commands(self, *, run_id: str = "", state: str = "") -> list[CommandRecord]:
@@ -2376,6 +2382,7 @@ class ControlDB:
                 """,
                 (run_id, sha, base_sha, squash_sha, pushed_at or _now(), by),
             )
+            self._bump_epoch()
         return [p for p in self.promotions(run_id) if p.candidate_sha == sha][0]
 
     def promotions(self, run_id: str | None = None) -> list[PromotionRecord]:

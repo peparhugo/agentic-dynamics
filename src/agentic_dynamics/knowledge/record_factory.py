@@ -98,6 +98,11 @@ def record_to_artifact(record: KnowledgeRecord) -> bytes:
     return json.dumps(data, sort_keys=True).encode("utf-8")
 
 
+def record_artifact_hash(record: KnowledgeRecord) -> str:
+    """The content identity over the durable artifact bytes (single hash-input owner)."""
+    return _sha256_bytes(record_to_artifact(record))
+
+
 def build_record(
     *,
     source_type: str,
@@ -202,8 +207,6 @@ def build_record(
     extractor_version = fields["extractor_version"]
 
     record = KnowledgeRecord(**fields)
-    content_hash = _sha256_bytes(record_to_artifact(record))
-    knowledge_id = compute_knowledge_id(
-        entity_id, revision, content_hash, extractor_version
-    )
+    content_hash = record_artifact_hash(record)
+    knowledge_id = compute_knowledge_id(entity_id, revision, content_hash, extractor_version)
     return replace(record, content_hash=content_hash, knowledge_id=knowledge_id)

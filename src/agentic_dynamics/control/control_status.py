@@ -450,7 +450,8 @@ def run_gate_context(db: ControlDB, run: RunRecord, *, pending_only: bool = Fals
 
     * gate rows exist → their distinct ids (``pending_only`` drops the ones that already carry
       an approval for this candidate sha — an approval recorded against an earlier tree never
-      clears a gate on a rewritten one);
+      clears a gate on a rewritten one); mechanical ``orchestrator`` verdict rows are excluded
+      because they are phase-gate outcomes, not approval requests;
     * no gate rows → ``[""]``: the run stopped for approval without a gate naming it, so the
       run itself is the subject and ``record_approval``'s empty gate is the identity. With
       ``pending_only`` and a bare approval already recorded, the context is empty — nothing is
@@ -468,7 +469,14 @@ def run_gate_context(db: ControlDB, run: RunRecord, *, pending_only: bool = Fals
         for a in db.approvals(run.run_id)
         if a.purpose in ("", PURPOSE_CHECKPOINT)
     }
-    gates = db.gate_results(run.run_id, candidate_sha=run.candidate_sha)
+    # phase_evidence records fired mechanical gates (commit-prefix, relabel, deploy) as
+    # gate_results with executor="orchestrator". They are verdicts about a phase, not pending
+    # human approval requests; only non-mechanical rows form the approval gate context.
+    gates = [
+        g
+        for g in db.gate_results(run.run_id, candidate_sha=run.candidate_sha)
+        if (g.executor or "").strip().lower() != "orchestrator"
+    ]
     if not gates:
         if pending_only and ("", run.candidate_sha) in approved:
             return []

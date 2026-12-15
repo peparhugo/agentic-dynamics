@@ -5940,7 +5940,9 @@ def test_same_candidate_namespace_never_serves_a_foreign_runs_findings(tmp_path)
     assert "k-finding-A" not in recorded_own_ids
 
 
-def test_reused_incoming_cell_id_is_never_promoted_to_run_findings(tmp_path, monkeypatch):
+def test_reused_incoming_cell_id_is_never_promoted_to_run_findings(
+    tmp_path, monkeypatch, no_retrieval_embeddings
+):
     """u3 (retrieval_serving REPAIR ROUND 4, the R2 final fix): the REQUIRED REUSED-ID falsifier.
 
     The round-3 review's open defect: the runner promoted an arbitrary incoming ``FINOPS_CELL_ID``
@@ -6041,7 +6043,9 @@ def test_reused_incoming_cell_id_is_never_promoted_to_run_findings(tmp_path, mon
     assert records_granted["g_adversarial_review"]["served_count"] == 2
 
 
-def test_no_incoming_id_withholds_derived_telemetry_namespace(tmp_path, monkeypatch):
+def test_no_incoming_id_withholds_derived_telemetry_namespace(
+    tmp_path, monkeypatch, no_retrieval_embeddings
+):
     """u3(a) (retrieval_serving REPAIR ROUND 3, final R2 repair): the NO-INCOMING-ID control.
 
     With NO incoming ``FINOPS_CELL_ID``, NO ``emit_scope``, and ``serving_scope_policy: default``,
@@ -6134,7 +6138,9 @@ def test_no_incoming_id_withholds_derived_telemetry_namespace(tmp_path, monkeypa
     assert records_granted["g_adversarial_review"]["served_count"] == 2
 
 
-def test_same_derived_namespace_runs_do_not_see_each_others_findings(tmp_path, monkeypatch):
+def test_same_derived_namespace_runs_do_not_see_each_others_findings(
+    tmp_path, monkeypatch, no_retrieval_embeddings
+):
     """u3(b) (retrieval_serving REPAIR ROUND 3, final R2 repair): the SAME-DERIVED-NAMESPACE
     control.
 

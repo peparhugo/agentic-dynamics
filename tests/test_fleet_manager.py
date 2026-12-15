@@ -1,14 +1,7 @@
-"""Tests for the fleet manager's ``submit`` verb (p1_submit_contract).
+"""Fleet infrastructure, not a workflow launch interface.
 
-The fleet-manager's job is narrow and deliberately dumb: mint a job id, LPUSH the submit
-command onto ``fleet:commands``, and record a "launching" entry on the board. It does NOT
-validate the request — that is the orchestrator's spawn-wrapper's job
-(``scripts/fleet/spawn_wrapper.py:validate_submit_request``, covered in
-``tests/test_spawn_wrapper.py``). These tests cover the supervisor-tier half of the contract:
-the LPUSH shape, the board record, the caller-stable request key (reconcile, never
-double-queue), and that nothing here refuses a concurrent submit for the same or another spec
-(there is no orchestrator lock; the ONE named refusal is a request key reused for a different
-submission).
+The retired CLI must refuse without Redis. Internal queue producers still use
+the command envelope, job board and retry contracts, tested on a fake Redis.
 """
 
 from __future__ import annotations
@@ -240,65 +233,61 @@ def test_send_submit_command_omits_image_field_when_not_given():
     assert "image" not in cmd
 
 
-def test_submit_cli_dispatches_through_main(monkeypatch, capsys):
-    # A true end-to-end CLI check: main()'s "submit" branch parses --spec/--goal/--model/
-    # --workdir and drives the same _send_submit_command path the unit tests above exercise
-    # directly — only _connect() is faked out (no real Redis in this test).
-    fm = _fleet_manager()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-
-    rc = fm.main(
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        ["--workdir", "/tmp/wt_cli", "--image", "fleet/job-example"],
+        ["--json", "--retry-safe", "--task-identity", "session:ses_x"],
+        ["--request-key", "req-cli", "--resume", "--parent-run-id", "parent"],
         [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-        ]
-    )
-    assert rc == 0
-
-    queued = [json.loads(raw) for raw in r._lists[fm.COMMANDS_KEY]]
-    assert len(queued) == 1
-    assert queued[0]["spec"] == "workflows/repository/fleet_job_submission.yaml"
-    assert queued[0]["workdir"] == "/tmp/wt_cli"
-
-    board = fm.build_board(r)
-    assert board["jobs"][0]["status"] == "launching"
-
-    out = capsys.readouterr().out
-    assert "fleet:commands <-" in out
-    assert "launching" in out
-
-
-def test_submit_cli_dispatches_the_optional_image_flag(monkeypatch):
+            "--aio-session-id",
+            "ses_cli",
+            "--aio-agent",
+            "aio-control",
+            "--binding-id",
+            "b" * 64,
+            "--task-revision",
+            "5",
+            "--binding-context-version",
+            "6",
+        ],
+        ["--admission-required", "--reserve-usd", "1", "--hard-cap-usd", "2"],
+    ],
+)
+def test_retired_submit_refuses_before_side_effects(extra, monkeypatch, capsys):
     fm = _fleet_manager()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
 
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--image",
-            "fleet/job-example",
-        ]
-    )
-    assert rc == 0
-    queued = [json.loads(raw) for raw in r._lists[fm.COMMANDS_KEY]]
-    assert queued[0]["image"] == "fleet/job-example"
+    def unexpected(*args, **kwargs):
+        pytest.fail("retired submit must not contact Redis, prepare, enqueue or record")
+
+    for name in (
+        "_connect",
+        "prepare_workspace",
+        "_send_submit_command",
+        "_record_submission_in_task",
+    ):
+        monkeypatch.setattr(fm, name, unexpected)
+    assert fm.main(["submit", "--spec", "missing.yaml", "--goal", "g", "--model", "m", *extra]) == 2
+    output = capsys.readouterr()
+    assert not output.out
+    assert "Docker workflow launch is retired" in output.err
+
+
+def test_submit_help_does_not_advertise_launch_options(capsys):
+    with pytest.raises(SystemExit) as exc:
+        _fleet_manager().main(["submit", "--help"])
+    assert exc.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "retired" in help_text and "--retry-safe" not in help_text
+
+
+def test_live_commands_still_reject_unknown_flags(monkeypatch):
+    fm = _fleet_manager()
+    monkeypatch.setattr(fm, "_connect", lambda: pytest.fail("invalid arguments"))
+    with pytest.raises(SystemExit) as exc:
+        fm.main(["resize", "--service", "demo", "--count", "2", "--retry-safe"])
+    assert exc.value.code == 2
 
 
 def test_send_submit_command_carries_the_extended_identity():
@@ -395,45 +384,6 @@ def test_send_submit_command_without_aio_carries_no_actor(monkeypatch):
     r = _FakeRedis()
     cmd = fm._send_submit_command(r, spec="s", goal="g", model="m", workdir="/tmp/w")
     assert "aio" not in cmd and "actor" not in cmd
-
-
-def test_submit_cli_dispatches_the_aio_identity_flags(monkeypatch):
-    """The tool's flags reach the envelope verbatim: tool → manager metadata path."""
-    import json
-
-    fm = _fleet_manager()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli_aio",
-            "--aio-session-id",
-            "ses_cli",
-            "--aio-agent",
-            "aio-control",
-            "--binding-id",
-            "b" * 64,
-            "--task-revision",
-            "5",
-        ]
-    )
-    assert rc == 0
-    queued = [json.loads(raw) for raw in r._lists[fm.COMMANDS_KEY]]
-    assert queued[0]["actor"] == "aio"
-    assert queued[0]["aio"] == {
-        "native_session_id": "ses_cli",
-        "agent": "aio-control",
-        "binding_id": "b" * 64,
-        "task_revision": 5,
-    }
 
 
 # ── The caller-stable request key (2026-09-16 delivery simplification, Unit 2) ──
@@ -578,29 +528,10 @@ def test_task_identity_scopes_the_retry_key_across_logical_tasks():
     assert len(r._lists[fm.COMMANDS_KEY]) == 2  # one command per logical task
 
 
-def test_submit_cli_carries_the_task_identity(tmp_path, monkeypatch, capsys):
+def test_task_identity_survives_queue_and_board():
     fm = _fleet_manager()
     r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--retry-safe",
-            "--task-identity",
-            "session:ses_x",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
+    payload = _keyed_submit(fm, r, retry_safe=True, request_key=None, task_identity="session:ses_x")
     assert payload["task_identity"] == "session:ses_x"
     queued = [json.loads(raw) for raw in r._lists[fm.COMMANDS_KEY]]
     assert queued[0]["task_identity"] == "session:ses_x"
@@ -617,66 +548,6 @@ def test_without_a_key_or_retry_safe_an_identical_submit_is_an_independent_new_r
     b = _keyed_submit(fm, r, request_key=None)
     assert a["job_id"] != b["job_id"]
     assert len(r._lists[fm.COMMANDS_KEY]) == 2
-
-
-def test_submit_cli_reconciles_a_keyed_retry(monkeypatch, capsys):
-    fm = _fleet_manager()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    argv = [
-        "submit",
-        "--spec",
-        "workflows/repository/fleet_job_submission.yaml",
-        "--goal",
-        "g",
-        "--model",
-        "anthropic/claude-sonnet-5",
-        "--workdir",
-        "/tmp/wt_cli",
-        "--request-key",
-        "req-cli",
-    ]
-    assert fm.main(argv) == 0
-    assert "launching" in capsys.readouterr().out
-    assert fm.main(argv) == 0
-    retry_out = capsys.readouterr().out
-    assert "fleet:jobs[" in retry_out and "reconciled" in retry_out
-    assert len(r._lists[fm.COMMANDS_KEY]) == 1
-
-
-def test_submit_cli_refuses_a_conflicting_key_with_exit_2(monkeypatch, capsys):
-    fm = _fleet_manager()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    base = [
-        "submit",
-        "--spec",
-        "workflows/repository/fleet_job_submission.yaml",
-        "--goal",
-        "g",
-        "--model",
-        "anthropic/claude-sonnet-5",
-        "--workdir",
-        "/tmp/wt_cli",
-        "--request-key",
-        "req-cli",
-    ]
-    assert fm.main(base) == 0
-    conflicting = [
-        "submit",
-        "--spec",
-        "workflows/repository/control_room_new_ui.yaml",
-        "--goal",
-        "g",
-        "--model",
-        "anthropic/claude-sonnet-5",
-        "--workdir",
-        "/tmp/wt_cli",
-        "--request-key",
-        "req-cli",
-    ]
-    assert fm.main(conflicting) == 2
-    assert "request key" in capsys.readouterr().err
 
 
 # ── The workspace preparation path (Unit 2) ────────────────────────────────────
@@ -862,294 +733,37 @@ def test_prepare_workspace_never_reuses_a_stale_workspace(tmp_path, monkeypatch)
     assert errors3 == [] and third == second
 
 
-def test_submit_cli_json_result_is_structured(monkeypatch, capsys):
-    """The durable interface is the fleet-submit/v1 document — never a parsed log line."""
-    fm = _fleet_manager()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert payload["schema"] == "fleet-submit/v1"
-    assert payload["job_id"] and payload["reconciled"] is False
-    assert payload["status"] == "launching"
-    assert payload["workdir"] == "/tmp/wt_cli"
-    assert payload["spec"] == "workflows/repository/fleet_job_submission.yaml"
-    assert payload["request_key"] == ""  # no key, no retry-safe: the caller chose neither
-    assert payload["prep_note"] == ""
-
-
-def test_submit_cli_prepares_a_workspace_when_workdir_is_omitted(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("request_key", [None, "explicit"])
+def test_internal_retry_checks_the_recorded_workspace(tmp_path, monkeypatch, request_key):
+    """Both key forms reconcile a retained, SHA-suffixed workspace, not a replacement."""
     fm, repo, worktrees = _prep_repo(tmp_path, monkeypatch)
     r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/demo.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "m",
-            "--json",
-        ]
+    inputs = dict(spec=_REQ_SPEC, goal="g", model="m")
+    original, _, errors = fm.prepare_workspace(**inputs)
+    assert not errors
+    first = fm._send_submit_command(
+        r, **inputs, workdir=str(original), retry_safe=True, task_identity="first"
     )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert payload["workdir"].startswith(str(worktrees))
-    assert "prepared" in payload["prep_note"]
-    assert Path(payload["workdir"]).exists()
-
-
-def test_submit_cli_retry_skips_workspace_preparation(tmp_path, monkeypatch, capsys):
-    """A retry must NEVER re-resolve the workspace: with the key present, preparation is
-    skipped entirely (nothing runs) — the same job reconciles even after main advances."""
-    fm, repo, worktrees = _prep_repo(tmp_path, monkeypatch)
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    argv = [
-        "submit",
-        "--spec",
-        "workflows/repository/demo.yaml",
-        "--goal",
-        "g",
-        "--model",
-        "m",
-        "--retry-safe",
-        "--json",
-    ]
-    assert fm.main(argv) == 0
-    first = json.loads(capsys.readouterr().out.strip())
-    first_path = first["workdir"]
-
     (repo / "advance.txt").write_text("x", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "advance", cwd=repo)
+    _git("add", "-A", cwd=repo).check_returncode()
+    _git("commit", "-m", "advance", cwd=repo).check_returncode()
+    fresh, _, errors = fm.prepare_workspace(**inputs)
+    assert not errors and fresh != original
+    assert fresh.name.endswith(_git("rev-parse", "HEAD", cwd=repo).stdout.strip()[:7])
+    options = dict(request_key=request_key, retry_safe=True, task_identity="second")
+    second = fm._send_submit_command(r, **inputs, **options, workdir=str(fresh))
+    assert second["job_id"] != first["job_id"]
 
-    assert fm.main(argv) == 0
-    retry = json.loads(capsys.readouterr().out.strip())
-    assert retry["job_id"] == first["job_id"] and retry["reconciled"] is True
-    assert retry["workdir"] == first_path
-    assert "retry: reconciling" in retry["prep_note"]
-    # Exactly one workspace (no SHA-suffixed sibling was created) and one queued command.
-    made = sorted(p.name for p in worktrees.iterdir())
-    assert made == [Path(first_path).name]
-    assert len(r._lists[fm.COMMANDS_KEY]) == 1
-
-
-def test_submit_cli_new_key_after_main_advances_gets_a_fresh_workspace(
-    tmp_path, monkeypatch, capsys
-):
-    """Reviewer repro (2026-09-16): a deliberate new submission (a NEW key) after main
-    advances must get a workspace AT the new tip — never the stale one."""
-    fm, repo, worktrees = _prep_repo(tmp_path, monkeypatch)
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    argv = [
-        "submit",
-        "--spec",
-        "workflows/repository/demo.yaml",
-        "--goal",
-        "g",
-        "--model",
-        "m",
-        "--retry-safe",
-        "--json",
-    ]
-    assert fm.main(argv) == 0
-    first = json.loads(capsys.readouterr().out.strip())
-
-    (repo / "advance.txt").write_text("x", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "advance", cwd=repo)
-    new_main = _git("rev-parse", "HEAD", cwd=repo).stdout.strip()
-
-    assert fm.main([*argv[:-1], "--request-key", "fresh-1", "--json"]) == 0
-    second = json.loads(capsys.readouterr().out.strip())
-    assert second["reconciled"] is False
-    assert second["workdir"] != first["workdir"]
-    assert second["workdir"].endswith(new_main[:7])
-    assert Path(second["workdir"]).exists()
-
-
-def test_explicit_key_retry_reuses_the_recorded_suffixed_workspace(tmp_path, monkeypatch, capsys):
-    """Reviewer finding (round 4): a retry resolves the workspace FROM the retained record —
-    the SHA-suffixed workspace assigned to the submission is reused (even after another main
-    advance) instead of failing as a DIFFERENT request."""
-    fm, repo, worktrees = _prep_repo(tmp_path, monkeypatch)
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    # 1) a first workspace at main_1 (the base name).
-    assert (
-        fm.main(
-            [
-                "submit",
-                "--spec",
-                "workflows/repository/demo.yaml",
-                "--goal",
-                "g",
-                "--model",
-                "m",
-                "--retry-safe",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    first = json.loads(capsys.readouterr().out.strip())
-
-    # 2) main advances; a NEW explicit key gets the SHA-suffixed workspace.
-    (repo / "advance.txt").write_text("x", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "advance", cwd=repo)
-    new_main = _git("rev-parse", "HEAD", cwd=repo).stdout.strip()
-    assert (
-        fm.main(
-            [
-                "submit",
-                "--spec",
-                "workflows/repository/demo.yaml",
-                "--goal",
-                "g",
-                "--model",
-                "m",
-                "--request-key",
-                "k1",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    second = json.loads(capsys.readouterr().out.strip())
-    assert second["reconciled"] is False
-    assert second["workdir"] != first["workdir"]
-    assert second["workdir"].endswith(new_main[:7])
-
-    # 3) ANOTHER main advance; the retry with the same key must reconcile to the RECORDED
-    #    (suffixed) workspace — not the reconstructed unsuffixed path.
-    (repo / "advance2.txt").write_text("x", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "advance2", cwd=repo)
-    assert (
-        fm.main(
-            [
-                "submit",
-                "--spec",
-                "workflows/repository/demo.yaml",
-                "--goal",
-                "g",
-                "--model",
-                "m",
-                "--request-key",
-                "k1",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    retry = json.loads(capsys.readouterr().out.strip())
-    assert retry["reconciled"] is True
-    assert retry["job_id"] == second["job_id"]
-    assert retry["workdir"] == second["workdir"]
-    assert "retry: reconciling" in retry["prep_note"]
-    names = sorted(p.name for p in worktrees.iterdir())
-    assert names == sorted([Path(first["workdir"]).name, Path(second["workdir"]).name])
-
-
-def test_auto_key_retry_reuses_the_recorded_suffixed_workspace(tmp_path, monkeypatch, capsys):
-    """The automatic-key variant: a second task's first submission gets the suffixed
-    workspace; its retry after another main advance reuses the recorded workspace + job —
-    no duplicate is queued."""
-    fm, repo, worktrees = _prep_repo(tmp_path, monkeypatch)
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    # task-a's first submission creates the base workspace at main_1.
-    assert (
-        fm.main(
-            [
-                "submit",
-                "--spec",
-                "workflows/repository/demo.yaml",
-                "--goal",
-                "g",
-                "--model",
-                "m",
-                "--retry-safe",
-                "--task-identity",
-                "task-a",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    first = json.loads(capsys.readouterr().out.strip())
-
-    # main advances; task-b's identical inputs get the SHA-suffixed workspace.
-    (repo / "advance.txt").write_text("x", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "advance", cwd=repo)
-    assert (
-        fm.main(
-            [
-                "submit",
-                "--spec",
-                "workflows/repository/demo.yaml",
-                "--goal",
-                "g",
-                "--model",
-                "m",
-                "--retry-safe",
-                "--task-identity",
-                "task-b",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    second = json.loads(capsys.readouterr().out.strip())
-    assert second["reconciled"] is False
-    assert second["workdir"] != first["workdir"]
-
-    # ANOTHER advance; task-b's retry must reconcile to the recorded workspace + job.
-    (repo / "advance2.txt").write_text("x", encoding="utf-8")
-    _git("add", "-A", cwd=repo)
-    _git("commit", "-m", "advance2", cwd=repo)
-    assert (
-        fm.main(
-            [
-                "submit",
-                "--spec",
-                "workflows/repository/demo.yaml",
-                "--goal",
-                "g",
-                "--model",
-                "m",
-                "--retry-safe",
-                "--task-identity",
-                "task-b",
-                "--json",
-            ]
-        )
-        == 0
-    )
-    retry = json.loads(capsys.readouterr().out.strip())
+    (repo / "advance.txt").write_text("xx", encoding="utf-8")
+    _git("commit", "-am", "advance again", cwd=repo).check_returncode()
+    entry = json.loads(r.hget(fm.REQUESTS_KEY, second["request_key"]))
+    assert entry["workdir"] == str(fresh)
+    retry = fm._send_submit_command(r, **inputs, **options, workdir=entry["workdir"])
     assert retry["reconciled"] is True and retry["job_id"] == second["job_id"]
-    assert retry["workdir"] == second["workdir"]
-    assert len(r._lists[fm.COMMANDS_KEY]) == 2  # one command per logical task
+    with pytest.raises(fm.RequestKeyConflictError):
+        fm._send_submit_command(r, **inputs, **options, workdir=str(original))
+    assert set(worktrees.iterdir()) == {original, fresh}
+    assert r.llen(fm.COMMANDS_KEY) == 2
 
 
 def test_two_successive_continuations_keep_the_canonical_provenance(tmp_path, monkeypatch):
@@ -1249,45 +863,44 @@ def _binding_store(tmp_path):
     return store, si.binding_authorization_id(binding)
 
 
-def test_a_submission_records_its_job_into_the_task_state(tmp_path, monkeypatch, capsys):
+def _recorded_job(fm, client, workdir, binding_id, *, context_version=1, task_identity="unit-3"):
+    """Exercise the queue and progress helpers, not the retired CLI.
+
+    The authorization epoch stays fixed while progress advances the context version.
+    No real Redis, workspace allocation or launch happens here.
+    """
+    aio = {
+        "native_session_id": "ses_aio",
+        "agent": "aio-control",
+        "binding_id": binding_id,
+        "task_revision": 1,
+        "context_version": context_version,
+    }
+    job = _keyed_submit(
+        fm,
+        client,
+        workdir=str(workdir),
+        request_key=None,
+        retry_safe=True,
+        aio=aio,
+        task_identity=task_identity,
+    )
+    note = fm._record_submission_in_task(aio=aio, job=job, spec=_REQ_SPEC, workdir=str(workdir))
+    return job, note
+
+
+def test_a_submission_records_its_job_into_the_task_state(tmp_path, monkeypatch):
     """Unit 3: the durable submit writes the pending job + one next action into the EXISTING
     binding (labeled [auto], version-guarded) — continuation glue without a reminder."""
     from agentic_dynamics.knowledge import session_ingestion as si
 
     fm = _fleet_manager()
     r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
     store, binding_id = _binding_store(tmp_path)
     monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(store))
 
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--aio-session-id",
-            "ses_aio",
-            "--aio-agent",
-            "aio-control",
-            "--binding-id",
-            binding_id,
-            "--task-revision",
-            "1",
-            "--binding-context-version",
-            "1",
-            "--retry-safe",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert payload["task_note"] == ""  # recorded cleanly
+    payload, note = _recorded_job(fm, r, tmp_path, binding_id)
+    assert not note
 
     binding = si.read_binding("ses_aio", artifact_dir=store)
     assert binding.status == si.BINDING_STATUS_FOUND
@@ -1302,14 +915,13 @@ def test_a_submission_records_its_job_into_the_task_state(tmp_path, monkeypatch,
     assert si.binding_authorization_version(binding.binding) == 1
 
 
-def test_a_stale_revision_never_overwrites_the_task_state(tmp_path, monkeypatch, capsys):
+def test_a_stale_revision_never_overwrites_the_task_state(tmp_path, monkeypatch):
     """The version guard: a submit carrying an OLD task revision reports the failure and
     leaves the newer binding untouched — a stale session cannot advance the task."""
     from agentic_dynamics.knowledge import session_ingestion as si
 
     fm = _fleet_manager()
     r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
     store, binding_id = _binding_store(tmp_path)
     monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(store))
     si.update_binding_context(
@@ -1319,78 +931,32 @@ def test_a_stale_revision_never_overwrites_the_task_state(tmp_path, monkeypatch,
         artifact_dir=store,
     )
 
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--aio-session-id",
-            "ses_aio",
-            "--aio-agent",
-            "aio-control",
-            "--binding-id",
-            binding_id,
-            "--task-revision",
-            "1",
-            "--binding-context-version",
-            "1",
-            "--retry-safe",
-            "--json",
-        ]
-    )
-    assert rc == 0  # the submission itself is unaffected (the job is durable)
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert "task state not updated" in payload["task_note"]
+    job, note = _recorded_job(fm, r, tmp_path, binding_id)
+    assert r.hget(fm.JOBS_KEY, job["job_id"])
+    assert "task state not updated" in note
     binding = si.read_binding("ses_aio", artifact_dir=store)
     assert binding.binding["next_action"] == "the newer AIO action"  # untouched
 
 
-def test_a_submission_without_a_store_reports_the_missing_task_update(monkeypatch, capsys):
+def test_a_submission_without_a_store_reports_the_missing_task_update(tmp_path, monkeypatch):
     """A missing store never fails the submission: the note reports it (best-effort glue)."""
     fm = _fleet_manager()
     r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", "/nonexistent/kb-store")
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--aio-session-id",
-            "ses_aio",
-            "--aio-agent",
-            "aio-control",
-            "--binding-id",
-            "b" * 64,
-            "--task-revision",
-            "1",
-            "--retry-safe",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert "task state not updated" in payload["task_note"]
+    monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(tmp_path / "absent"))
+    job, note = _recorded_job(fm, r, tmp_path, "b" * 64)
+    assert r.hget(fm.JOBS_KEY, job["job_id"])
+    assert "task state not updated" in note
 
 
 # ── Round 9: recording must not invalidate the queued command ─────────────────
 
 
-def _submit_fixture(tmp_path, monkeypatch):
+@pytest.fixture
+def submit_fixture(tmp_path, monkeypatch):
     """A canonical repo (origin + the submit spec) + the manager on a fake redis —
     everything the REAL submission validator needs (spec compile + project identity)."""
+    # Even validation creates per-phase state directories for the mount contract.
+    monkeypatch.setenv("FINOPS_OPENCODE_STATE_ROOT", str(tmp_path / "state"))
     fm = _fleet_manager()
     repo = tmp_path / "canonical"
     repo.mkdir()
@@ -1407,13 +973,8 @@ def _submit_fixture(tmp_path, monkeypatch):
         ],
         check=True,
     )
-    spec_src = (
-        Path(__file__).resolve().parent.parent
-        / "workflows"
-        / "repository"
-        / "fleet_job_submission.yaml"
-    )
-    spec_dst = repo / "workflows" / "repository" / "fleet_job_submission.yaml"
+    spec_src = ROOT / _REQ_SPEC
+    spec_dst = repo / _REQ_SPEC
     spec_dst.parent.mkdir(parents=True)
     spec_dst.write_bytes(spec_src.read_bytes())
     git = ["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t"]
@@ -1421,62 +982,26 @@ def _submit_fixture(tmp_path, monkeypatch):
     subprocess.run([*git, "commit", "-qm", "init"], check=True)
     workdir = tmp_path / "wt_entry"
     workdir.mkdir()
-    r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
-    return fm, repo, r, workdir
+    return fm, repo, _FakeRedis(), workdir
 
 
-def _aio_argv(*, auth_id, auth_version, context_version, workdir, extra=()):
-    return [
-        "submit",
-        "--spec",
-        "workflows/repository/fleet_job_submission.yaml",
-        "--goal",
-        "g",
-        "--model",
-        "anthropic/claude-sonnet-5",
-        "--workdir",
-        str(workdir),
-        "--aio-session-id",
-        "ses_aio",
-        "--aio-agent",
-        "aio-control",
-        "--binding-id",
-        auth_id,
-        "--task-revision",
-        str(auth_version),
-        "--binding-context-version",
-        str(context_version),
-        *extra,
-        "--json",
-    ]
-
-
-def test_a_recorded_submission_still_passes_delayed_consumption(tmp_path, monkeypatch, capsys):
+def test_a_recorded_submission_still_passes_delayed_consumption(
+    tmp_path, monkeypatch, submit_fixture
+):
     """Round-9 regression: the submit's own recording must not invalidate the queued command.
-    Mint through the real CLI (which records progress), then validate + dry-run the SAME
+    Record progress, then validate + dry-run the SAME
     queued command exactly as the worker and the broker would — binding id and revision
     checks included."""
     from scripts.fleet.launch_broker import submit_run
     from scripts.fleet.spawn_wrapper import validate_submit_request
 
-    fm, repo, r, workdir = _submit_fixture(tmp_path, monkeypatch)
+    fm, repo, r, workdir = submit_fixture
     store, auth_id = _binding_store(tmp_path)
     monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(store))
     monkeypatch.setattr("scripts.fleet.launch_broker.admission_required", lambda: False)
 
-    rc = fm.main(
-        _aio_argv(
-            auth_id=auth_id,
-            auth_version=1,
-            context_version=1,
-            workdir=workdir,
-            extra=("--retry-safe",),
-        )
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert payload["task_note"] == ""  # the recording happened (context 1 -> 2)
+    _, note = _recorded_job(fm, r, workdir, auth_id)
+    assert not note
 
     command = json.loads(r._lists[fm.COMMANDS_KEY][0])
     # DELAYED CONSUMPTION: the real validator still accepts the queued command.
@@ -1487,29 +1012,20 @@ def test_a_recorded_submission_still_passes_delayed_consumption(tmp_path, monkey
     assert outcome["ok"] is True
 
 
-def test_a_genuine_task_change_still_rejects_its_pending_command(tmp_path, monkeypatch, capsys):
+def test_a_genuine_task_change_still_rejects_its_pending_command(
+    tmp_path, monkeypatch, submit_fixture
+):
     """The stale-task rejection is preserved for genuine changes: an acceptance update
     advances the authorization epoch and the previously queued command is refused."""
     from agentic_dynamics.knowledge import session_ingestion as si
     from scripts.fleet.spawn_wrapper import validate_submit_request
 
-    fm, repo, r, workdir = _submit_fixture(tmp_path, monkeypatch)
+    fm, repo, r, workdir = submit_fixture
     store, auth_id = _binding_store(tmp_path)
     monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(store))
 
-    assert (
-        fm.main(
-            _aio_argv(
-                auth_id=auth_id,
-                auth_version=1,
-                context_version=1,
-                workdir=workdir,
-                extra=("--retry-safe",),
-            )
-        )
-        == 0
-    )
-    capsys.readouterr()
+    _, note = _recorded_job(fm, r, workdir, auth_id)
+    assert not note
     command = json.loads(r._lists[fm.COMMANDS_KEY][0])
 
     si.update_binding_context(
@@ -1523,44 +1039,24 @@ def test_a_genuine_task_change_still_rejects_its_pending_command(tmp_path, monke
     assert any("stale task revision" in e for e in errors), errors
 
 
-def test_multiple_pending_submissions_survive_progress_recording(tmp_path, monkeypatch, capsys):
+def test_multiple_pending_submissions_survive_progress_recording(
+    tmp_path, monkeypatch, submit_fixture
+):
     """Progress recording is per-write, not per-command: two commands minted against the
     same task state both survive each other's recordings — and a repeated reconciliation
     reuses the first job without disturbing either authorization."""
     from scripts.fleet.spawn_wrapper import validate_submit_request
 
-    fm, repo, r, workdir = _submit_fixture(tmp_path, monkeypatch)
+    fm, repo, r, workdir = submit_fixture
     store, auth_id = _binding_store(tmp_path)
     monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(store))
 
-    assert (
-        fm.main(
-            _aio_argv(
-                auth_id=auth_id,
-                auth_version=1,
-                context_version=1,
-                workdir=workdir,
-                extra=("--retry-safe",),
-            )
-        )
-        == 0
+    first, note = _recorded_job(fm, r, workdir, auth_id)
+    assert not note
+    second, note = _recorded_job(
+        fm, r, workdir, auth_id, context_version=2, task_identity="second-pending"
     )
-    first = json.loads(capsys.readouterr().out.strip())
-
-    # The second submission reads the POST-recording context version (as the tool would).
-    assert (
-        fm.main(
-            _aio_argv(
-                auth_id=auth_id,
-                auth_version=1,
-                context_version=2,
-                workdir=workdir,
-                extra=("--retry-safe", "--task-identity", "second-pending"),
-            )
-        )
-        == 0
-    )
-    second = json.loads(capsys.readouterr().out.strip())
+    assert not note
     assert second["job_id"] != first["job_id"]
 
     commands = [json.loads(raw) for raw in r._lists[fm.COMMANDS_KEY]]
@@ -1570,19 +1066,8 @@ def test_multiple_pending_submissions_survive_progress_recording(tmp_path, monke
         assert errors == [], (command["job_id"], errors)
 
     # A repeated reconciliation (the FIRST submission retried) returns its original job.
-    assert (
-        fm.main(
-            _aio_argv(
-                auth_id=auth_id,
-                auth_version=1,
-                context_version=3,
-                workdir=workdir,
-                extra=("--retry-safe",),
-            )
-        )
-        == 0
-    )
-    retry = json.loads(capsys.readouterr().out.strip())
+    retry, note = _recorded_job(fm, r, workdir, auth_id, context_version=3)
+    assert not note
     assert retry["reconciled"] is True and retry["job_id"] == first["job_id"]
     assert len(r._lists[fm.COMMANDS_KEY]) == 2  # nothing new queued
 
@@ -1601,22 +1086,12 @@ def _load_session_open(name: str):
     return module
 
 
-def test_a_submission_supersedes_a_completed_next_action_in_the_capsule(
-    tmp_path, monkeypatch, capsys
-):
-    """End-to-end: the REAL submit path records over a stale instruction, and the capsule the
-    per-request carrier composes no longer instructs the completed sequence.
-
-    This closes the loop the binding-layer tests leave open — action -> binding -> carrier:
-    seed the c15 stale next action, run ``fleet_manager submit`` (the confirmed action the AIO
-    actually takes), then compose the capsule from the read-back binding and assert the stale
-    instruction is gone while the [auto] job record is the one next action.
-    """
+def test_a_submission_supersedes_a_completed_next_action_in_the_capsule(tmp_path, monkeypatch):
+    """A progress write supersedes stale instructions in the next composed capsule."""
     from agentic_dynamics.knowledge import session_ingestion as si
 
     fm = _fleet_manager()
     r = _FakeRedis()
-    monkeypatch.setattr(fm, "_connect", lambda: r)
     store, binding_id = _binding_store(tmp_path)
     monkeypatch.setenv("FINOPS_KB_ARTIFACT_DIR", str(store))
 
@@ -1629,34 +1104,8 @@ def test_a_submission_supersedes_a_completed_next_action_in_the_capsule(
         publish=False,
     )
 
-    rc = fm.main(
-        [
-            "submit",
-            "--spec",
-            "workflows/repository/fleet_job_submission.yaml",
-            "--goal",
-            "g",
-            "--model",
-            "anthropic/claude-sonnet-5",
-            "--workdir",
-            "/tmp/wt_cli",
-            "--aio-session-id",
-            "ses_aio",
-            "--aio-agent",
-            "aio-control",
-            "--binding-id",
-            binding_id,
-            "--task-revision",
-            "1",
-            "--binding-context-version",
-            "2",
-            "--retry-safe",
-            "--json",
-        ]
-    )
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out.strip())
-    assert payload["task_note"] == ""  # recorded cleanly
+    payload, note = _recorded_job(fm, r, tmp_path, binding_id, context_version=2)
+    assert not note
 
     binding = si.read_binding("ses_aio", artifact_dir=store).binding
     assert binding is not None

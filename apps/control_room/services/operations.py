@@ -676,8 +676,41 @@ def _age_label(started_at: Any, now: Any | None) -> str:
     return f"{seconds // 86400}d ago"
 
 
+def _owed_decision_rows(packet: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Decision rows that actually require a human choice.
+
+    ``cancel`` is a legal action for every active run, but merely running is not a decision
+    owed. Keep cancel only for an unbound promotable (where the room must show the blocked
+    advance); approve/promote rows always remain.
+    """
+    promotable = {
+        str(entry.get("run_id"))
+        for entry in packet.get("promotable_runs") or []
+        if isinstance(entry, Mapping) and entry.get("run_id")
+    }
+    return [
+        row
+        for row in decision_rows(packet)
+        if row.get("action") != "cancel" or str(row.get("run_id") or "") in promotable
+    ]
+
+
+def decision_actions(packet: Mapping[str, Any] | None) -> dict[str, str]:
+    """The packet's legal one-action-per-run map; state alone never grants eligibility."""
+    return {
+        str(row["run_id"]): str(row["action"])
+        for row in _owed_decision_rows(packet or {})
+        if row.get("run_id") and row.get("action")
+    }
+
+
 def _run_ref(
-    db: Any, ref: Mapping[str, Any], *, attention_ids: set[str], now: Any | None
+    db: Any,
+    ref: Mapping[str, Any],
+    *,
+    attention_ids: set[str],
+    now: Any | None,
+    decision_action_map: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Enrich one packet reference with the service-owned roster facets.
 
@@ -706,13 +739,7 @@ def _run_ref(
             "terminal.target": run_evidence._workspace_target(detail, ledger),
             "attempt.number": run_evidence._attempt_number(detail),
             "cost.provenance": (detail or {}).get("cost", {}).get("provenance", "unknown"),
-            "decision.eligibility": (
-                "approve"
-                if state == RunState.AWAITING_APPROVAL.value
-                else "promote"
-                if state == RunState.PROMOTABLE.value
-                else "inspect"
-            ),
+            "decision.eligibility": (decision_action_map or {}).get(run_id, "inspect"),
             "decision.receipt": run_evidence._receipt_state(detail),
             "evidence.advisory": evidence.get("narration", "unknown"),
             "attention.state": "active" if run_id in attention_ids else "none",
@@ -788,6 +815,43 @@ def decision_rows(packet: Mapping[str, Any]) -> list[dict[str, Any]]:
     return sorted(
         chosen.values(), key=lambda row: (_DECISION_PRIORITY[row["action"]], row["run_id"])
     )
+
+
+def decision_summary(packet: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The highest-priority decision owed, or an explicit none/unknown.
+
+    The queue is the packet's derived safe_actions ordering (via ``decision_rows``); a
+    missing control plane is unknown, never an empty decision queue.
+    """
+    if packet is None:
+        return {
+            "state": "unknown",
+            "target": "unknown",
+            "kind": "unknown",
+            "epoch": 0,
+            "authority": "unknown",
+            "eligibility": "unknown",
+        }
+    epoch = int(packet.get("control_epoch", 0))
+    rows = _owed_decision_rows(packet)
+    if rows:
+        row = rows[0]
+        return {
+            "state": "pending",
+            "target": row["run_id"],
+            "kind": row["action"],
+            "epoch": epoch,
+            "authority": "controller",
+            "eligibility": row["action"],
+        }
+    return {
+        "state": "none",
+        "target": "none",
+        "kind": "none",
+        "epoch": epoch,
+        "authority": "none",
+        "eligibility": "none",
+    }
 
 
 def order_run_refs(runs: list[Mapping[str, Any]], attention_ids: set[str]) -> list[dict[str, Any]]:
@@ -886,13 +950,14 @@ def operational_snapshot(
         degraded=degraded or (),
     )
 
-    decisions = decision_rows(packet)
+    action_map = decision_actions(packet)
+    decisions = [row for row in decision_rows(packet) if row["run_id"] in action_map]
     attention = decisions
-    attention_ids = {str(entry.get("run_id") or "") for entry in decisions}
+    attention_ids = set(action_map)
     # `active_runs` is the packet's complete non-terminal block, including promotable.  Do not
     # append the separate promotable projection to it: that would duplicate those rows on screen.
     active_runs = [
-        _run_ref(db, entry, attention_ids=attention_ids, now=now)
+        _run_ref(db, entry, attention_ids=attention_ids, now=now, decision_action_map=action_map)
         for entry in packet.get("active_runs", [])
     ]
     active_runs = order_run_refs(active_runs, attention_ids)
@@ -909,7 +974,9 @@ def operational_snapshot(
             if record.state not in TERMINAL_RUN_STATES
             else run_ref(record)
         )
-        all_runs.append(_run_ref(db, base, attention_ids=attention_ids, now=now))
+        all_runs.append(
+            _run_ref(db, base, attention_ids=attention_ids, now=now, decision_action_map=action_map)
+        )
     worker_health = _worker_health(packet)
     degraded_notes = list(packet.get("degraded", []))
     summary = {

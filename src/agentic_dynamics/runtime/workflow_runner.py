@@ -171,6 +171,20 @@ from agentic_dynamics.runtime.change_analyzer import (
     ChangeInput,
     run_change_analysis,
 )
+from agentic_dynamics.runtime.deploy_gate import (
+    DEPLOY_OUTPUT_PATTERNS as DEPLOY_OUTPUT_PATTERNS,
+)
+from agentic_dynamics.runtime.deploy_gate import DEPLOY_PATTERNS as DEPLOY_PATTERNS
+from agentic_dynamics.runtime.deploy_gate import _commands_from_event as _commands_from_event
+from agentic_dynamics.runtime.deploy_gate import (
+    _deploy_output_pattern_match as _deploy_output_pattern_match,
+)
+from agentic_dynamics.runtime.deploy_gate import _deploy_pattern_match as _deploy_pattern_match
+from agentic_dynamics.runtime.deploy_gate import _enforce_deploy_gate as _enforce_deploy_gate
+from agentic_dynamics.runtime.deploy_gate import _output_from_event as _output_from_event
+from agentic_dynamics.runtime.deploy_gate import (
+    _scan_transcript_for_deploys as _scan_transcript_for_deploys,
+)
 from agentic_dynamics.runtime.escalation import EscalationPlan
 from agentic_dynamics.runtime.executor import (
     LocalAgentExecutor,
@@ -186,6 +200,16 @@ from agentic_dynamics.runtime.phase_evidence import (
     iso_now,
     phase_gate_verdicts,
 )
+from agentic_dynamics.runtime.phase_watchdog import (
+    PHASE_WATCHDOG_DEFAULT_MIN as PHASE_WATCHDOG_DEFAULT_MIN,
+)
+from agentic_dynamics.runtime.phase_watchdog import PHASE_WATCHDOG_ENV as PHASE_WATCHDOG_ENV
+from agentic_dynamics.runtime.phase_watchdog import PhaseWatchdog as PhaseWatchdog
+from agentic_dynamics.runtime.phase_watchdog import (
+    _is_meaningful_step_event as _is_meaningful_step_event,
+)
+from agentic_dynamics.runtime.phase_watchdog import _resolve_activity_db as _resolve_activity_db
+from agentic_dynamics.runtime.phase_watchdog import _resolve_watchdog_min as _resolve_watchdog_min
 
 # Routing + telemetry are consumed through the runtime-owned contracts (refactor-repair
 # Debt-2): the ``Router`` decision and the ``TelemetryPublisher`` are injected at the
@@ -1148,8 +1172,6 @@ ANALYZER_LEG_TIMEOUT_SECONDS = 360.0
 # Threshold resolution: explicit ``phase_watchdog_min`` argument > ``FINOPS_PHASE_WATCHDOG_MIN``
 # env > ``PHASE_WATCHDOG_DEFAULT_MIN`` (20 — below the observed 45-65-min stalls, above any
 # legit step gap, the longest observed ~10 min). A value <= 0 disables the watchdog for the run.
-PHASE_WATCHDOG_ENV = "FINOPS_PHASE_WATCHDOG_MIN"
-PHASE_WATCHDOG_DEFAULT_MIN = 20.0
 
 
 def _call_with_deadline(fn: Callable[[], Any], *, timeout: float) -> tuple[bool, Any]:
@@ -2687,247 +2709,6 @@ def _completed_phases_from_index(
         return set()  # never block a resume on an index/ledger problem
 
 
-def _resolve_activity_db() -> Path | None:
-    """The per-attempt opencode store for child-session liveness, or None (never the host store).
-
-    The fleet cell sets ``XDG_DATA_HOME`` into its own ``/state`` namespace (spawn_wrapper's
-    STATE_ENV_KEYS) — that store is the cell's alone, so its newest message/part across all
-    sessions is legitimate phase activity. Without an explicit XDG_DATA_HOME (an in-process
-    run against the operator's shared store) the probe is DISABLED: an unrelated session's
-    writes must never keep a stalled phase alive.
-    """
-    base = os.environ.get("XDG_DATA_HOME", "").strip()
-    if not base:
-        return None
-    return Path(base).expanduser() / "opencode" / "opencode.db"
-
-
-class PhaseWatchdog:
-    """Stall monitor for one agent phase (cap_runner_hardening p1).
-
-    The agent's steps land in ``<workdir>/.instrument/session.jsonl`` — the adapters append
-    each event line to that file LIVE while the seam is present, so the file's mtime IS the
-    last-step time. The monitor polls that age — NOT wall time — so a phase that keeps
-    producing steps never fires no matter how long it runs, while an agent whose last step
-    is stale past the threshold is SIGTERM'd (via the ``kill`` handle the adapter registered
-    in the seam) and the phase fails with reason ``STALLED`` plus the evidence (last-step
-    timestamp, stale age, transcript tail).
-
-    Threshold: ``FINOPS_PHASE_WATCHDOG_MIN`` env / CLI ``--phase-watchdog-min``, default 20
-    minutes (the measured stalls were 45-65 min; no legit step gap observed beyond ~10 min).
-    A threshold <= 0 disables the watchdog — agent phases then run unwrapped, byte-identical
-    to the pre-hardening runner. Non-agent phases never construct one (test phases run
-    in-process via ``test_runner``).
-
-    The monitor is cheap: each poll reads only the bytes appended to the transcript since the
-    previous poll (a few lines), so it adds no meaningful overhead to a compliant phase.
-
-    CHILD-SESSION COVERAGE (2026-09-22, the delegation false positive): the adapter's
-    transcript carries only the TOP-LEVEL session's events, so a phase whose agent blocks on
-    delegated subagents (the roster's ``explore``/specialist children — normal since the agent
-    layer landed) looked STALLED while its children streamed tokens: L33's execute was
-    SIGTERM'd at exactly 20.0 min with three child sessions actively working. When the
-    per-attempt state namespace is EXPLICIT (``XDG_DATA_HOME`` points into the cell's
-    ``/state`` — the fleet's own isolation), the monitor ALSO probes that namespace's opencode
-    SQLite store for the newest message/part update ACROSS ALL SESSIONS: real child activity
-    advances the stall clock; a genuinely hung tree (no new rows anywhere) still fires. The
-    probe is deliberately DISABLED when ``XDG_DATA_HOME`` is unset (an in-process run on a
-    shared store must never be kept alive by an unrelated session), and every probe failure is
-    a no-op — the transcript remains the primary clock.
-
-    Adversarial note (cap_runner_hardening p5): the stall clock advances ONLY on MEANINGFUL
-    step events — a valid session event line whose ``type`` is in :data:`_MEANINGFUL_EVENT_TYPES`
-    (the vocabulary the adapters emit: step_start/step_finish/text/reasoning/tool_use/…). A
-    junk heartbeat — a non-JSON line or a dict without a recognized event type — touches the
-    file but does NOT reset the clock, so an agent that writes keep-alive garbage without real
-    progress is still SIGTERM'd. Accepted limitation: a heartbeat forged to LOOK like a real
-    event (``{"type":"step_start"}``) cannot be distinguished from a genuine one — the
-    transcript is the model's own output channel, and the measured disease was total silence.
-    """
-
-    def __init__(
-        self,
-        workdir: str | Path,
-        threshold_min: float,
-        *,
-        poll_interval_s: float | None = None,
-        activity_db: str | Path | None = None,
-    ) -> None:
-        self.workdir = Path(workdir)
-        self.threshold_min = float(threshold_min)
-        #: the child-session liveness source: the per-attempt namespace's opencode SQLite
-        #: store. Explicit path wins; otherwise resolved ONLY from an explicit XDG_DATA_HOME
-        #: (the fleet cell's /state mount) — never from the shared host store.
-        self.activity_db = Path(activity_db) if activity_db else _resolve_activity_db()
-        self.threshold_s = self.threshold_min * 60.0
-        if self.threshold_s <= 0:
-            raise ValueError("phase watchdog threshold must be > 0")
-        #: the transcript the phase's agent writes its steps to (run_workflow passes the same
-        #: path as ``transcript_path`` so the adapter writes exactly the file being watched)
-        self.transcript = self.workdir / ".instrument" / "session.jsonl"
-        #: adaptive poll interval: short enough to catch small test thresholds promptly, long
-        #: enough to be negligible in production (<= 10s for the default 20-min threshold)
-        self.poll_interval_s = poll_interval_s or max(0.25, min(self.threshold_s / 8.0, 10.0))
-        #: the shared kill seam — ``stream_subprocess`` populates ``["kill"]`` the moment the
-        #: agent process spawns, so this monitor can SIGTERM a process it never spawned
-        self.seam: dict[str, Any] = {"kill": None, "killed": False}
-        self._start = time.time()
-        #: the stall clock — the last time a MEANINGFUL step event landed (not the file mtime):
-        #: a junk heartbeat must not reset it (adversarial p5). The transcript is re-read only
-        #: from the last offset, so the poll stays cheap as the file grows.
-        self._last_activity = self._start
-        self._last_offset = 0
-        self._last_size = 0
-
-    def _poll_transcript(self) -> None:
-        """Read newly-appended transcript lines and advance the stall clock for meaningful steps.
-
-        Only bytes added since the last poll are read (a cheap incremental tail); a truncated
-        file (the adapter's end-of-phase rewrite) resets the offset so the rescan starts clean.
-        """
-        try:
-            size = self.transcript.stat().st_size
-        except OSError:
-            return
-        if size < self._last_size:  # truncated — the adapter's final write_text; rescan from top
-            self._last_offset = 0
-        self._last_size = size
-        if size <= self._last_offset:
-            return
-        with open(self.transcript, "rb") as fh:
-            fh.seek(self._last_offset)
-            new = fh.read()
-        if new.endswith(b"\n"):
-            complete = new[:-1].split(b"\n") if len(new) > 1 else []
-            self._last_offset = size
-        else:
-            # keep a possibly-partial trailing line for the next poll
-            pieces = new.split(b"\n")
-            complete = pieces[:-1] if len(pieces) > 1 else []
-            self._last_offset = size - len(pieces[-1])
-        for line in complete:
-            if _is_meaningful_step_event(line):
-                self._last_activity = time.time()
-
-    def _last_step_age(self) -> float:
-        """Seconds since the transcript's last MEANINGFUL step event (phase start if none yet)."""
-        return time.time() - self._last_activity
-
-    def _last_step_at_iso(self) -> str:
-        return datetime.fromtimestamp(self._last_activity, timezone.utc).isoformat()
-
-    def _transcript_tail(self, max_lines: int = 5, max_chars: int = 400) -> str:
-        try:
-            lines = self.transcript.read_text().splitlines()
-        except OSError:
-            return ""
-        tail = "\n".join(lines[-max_lines:])
-        if len(tail) > max_chars:
-            tail = tail[-max_chars:]
-        return tail or "(no transcript yet)"
-
-    def _poll_activity_probe(self) -> None:
-        """Advance the stall clock on ANY session's newest message/part update (child work).
-
-        Read-only, fail-open: a missing/unreadable store is a no-op (the transcript clock
-        stands). Timestamps are epoch milliseconds in the store; the newest across the
-        ``message`` and ``part`` tables is the phase tree's last real activity.
-        """
-        if self.activity_db is None:
-            return
-        if not self.activity_db.is_file():
-            return
-        try:
-            import sqlite3
-
-            con = sqlite3.connect(f"file:{self.activity_db}?mode=ro", uri=True, timeout=1.0)
-            try:
-                newest = 0.0
-                for table in ("message", "part"):
-                    row = con.execute(f"select max(time_updated) from {table}").fetchone()
-                    value = float(row[0]) if row and row[0] is not None else 0.0
-                    newest = max(newest, value)
-            finally:
-                con.close()
-        except Exception:  # noqa: BLE001 — an unreadable store never fabricates activity
-            return
-        if newest <= 0:
-            return
-        seconds = newest / 1000.0 if newest > 1e11 else newest
-        if seconds > self._last_activity:
-            self._last_activity = seconds
-
-    def check_stall(self) -> dict[str, Any] | None:
-        """Return the STALLED evidence when no MEANINGFUL step has landed past the threshold."""
-        self._poll_transcript()
-        self._poll_activity_probe()
-        age = self._last_step_age()
-        if age < self.threshold_s:
-            return None
-        return {
-            "reason": "STALLED",
-            "last_step_at": self._last_step_at_iso(),
-            "stale_age_s": round(age, 1),
-            "stale_min": round(age / 60.0, 1),
-            "threshold_min": self.threshold_min,
-            "transcript_tail": self._transcript_tail(),
-        }
-
-    def kill_agent(self) -> None:
-        """SIGTERM the stalled agent via the seam the adapter registered (best-effort)."""
-        self.seam["killed"] = True
-        kill = self.seam.get("kill")
-        if kill is not None:
-            with contextlib.suppress(Exception):  # the agent may have already exited
-                kill()
-
-
-#: The session-event vocabulary the adapters write to the transcript. ONLY a line whose
-#: ``type`` is in this set counts as a meaningful step for the stall clock (adversarial p5):
-#: a real session emits step boundaries + the events of each step, so continuous work keeps
-#: the watchdog alive; a junk heartbeat line does not. Kept generous so a legitimate long tool
-#: call (whose ``tool_use``/``text``/``reasoning`` events keep landing) never looks stalled.
-_MEANINGFUL_EVENT_TYPES: frozenset[str] = frozenset(
-    {
-        "step_start",
-        "step_finish",
-        "message",
-        "text",
-        "reasoning",
-        "tool_use",
-        "tool",
-        "file",
-        "add",
-        "snapshot",
-    }
-)
-
-
-def _is_meaningful_step_event(line: bytes) -> bool:
-    """True when ``line`` parses as a session event with a recognized ``type``."""
-    try:
-        event = json.loads(line)
-    except (ValueError, TypeError):
-        return False
-    if not isinstance(event, dict):
-        return False
-    kind = event.get("type")
-    return isinstance(kind, str) and kind in _MEANINGFUL_EVENT_TYPES
-
-
-def _resolve_watchdog_min(cli_value: float | None) -> float:
-    """Resolve the phase-watchdog threshold: explicit arg > env > default (cap p1 hard rule 5)."""
-    if cli_value is not None:
-        return float(cli_value)
-    raw = os.environ.get(PHASE_WATCHDOG_ENV, "").strip()
-    if raw:
-        try:
-            return float(raw)
-        except ValueError:
-            pass
-    return PHASE_WATCHDOG_DEFAULT_MIN
-
-
 def _executor_as_run_agent(
     executor: StepExecutor,
     *,
@@ -3182,267 +2963,6 @@ def run_concrete_step(
         phases=[phase],
         ended_at=_now(),
     )
-
-
-# ── Deploy gate (cap_runner_hardening p2) ──────────────────────────────────────────────────
-#
-# The measured disease: terra ran ``firebase deploy`` from a non-deploy phase and silently
-# overwrote the production site (the revamp2 p3 session — the replay evidence is the transcript
-# line whose bash input was ``firebase deploy --only hosting && firebase deploy --only hosting
-# --project agentic-dynamics``). The gate is the technical, deterministic fix: after an agent
-# phase, the runner scans the phase's session transcript for production-deploy commands; a hit
-# in a phase NOT marked ``deploy_allowed: true`` fails the phase with reason ``DEPLOY_GATE`` +
-# the offending command + its transcript line as evidence.
-#
-# Honest detection scope (p5 adversary — what it can and cannot catch):
-#   CAN catch (TWO tiers, both on the bash tool_use event the agent actually ran):
-#     - the COMMAND tier: the tool input contains a firebase production-deploy invocation —
-#       ``firebase deploy`` (any flags), ``firebase --project <production-host>``, ``firebase
-#       hosting deploy``, including chained (``&&``/``;``), with any working directory, and the
-#       ``npx firebase-tools deploy`` form (the ``firebase``-token boundary still matches before
-#       the ``-tools`` suffix). The spec's pattern list verbatim, kept in this tuple.
-#     - the OUTPUT tier: the tool's captured output carries firebase's production-deploy banner
-#       (``Deploy complete!``, ``hosting[ai-finops-rulebook|agentic-dynamics]``, ``Hosting URL:
-#       https://…web.app``). This catches INDIRECTION — a script file (``./deploy.sh``), an
-#       alias, or a variable that reaches ``firebase deploy`` without the literal command in the
-#       tool input: a real firebase deploy prints this banner regardless of how it was invoked.
-#   CANNOT catch (documented limitation): indirection that never surfaces the literal command
-#   NOR the deploy banner in THIS phase's transcript — e.g. an alias/variable defined in an
-#   EARLIER phase or a wrapper that suppresses firebase's output. The gate reads the transcript
-#   deterministically and cannot resolve shell state across phases. Residual risk is bounded:
-#   the measured disease was an agent plainly running ``firebase deploy``, and the deploy_allowed
-#   marker + the failed phase + operator stop give the blast radius the operator gets to see.
-#   The output tier deliberately does NOT scan file contents or non-bash tool events (a skill
-#   document quoting the deploy command is not a deploy).
-#
-# Simpler honest schema rule (spec (d)): ANY phase may declare ``deploy_allowed: true`` — the
-# validator only type-checks it (must be a real boolean) and the post-scan enforces the intent.
-# A phase that carries the marker but never deploys is fine; a phase that deploys without it
-# fails. No naming rule, no "only the deploy phase" special case.
-DEPLOY_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bfirebase\b[^\n]*\bdeploy\b"), "firebase deploy"),
-    (
-        re.compile(r"\bfirebase\b[^\n]*\b--project\s+(?:agentic-dynamics|ai-finops-rulebook)\b"),
-        "firebase --project <production-host>",
-    ),
-    (re.compile(r"\bfirebase\b[^\n]*\bhosting\s+deploy\b"), "firebase hosting deploy"),
-]
-
-#: The OUTPUT tier's signatures — firebase's production-deploy banner, printed regardless of how
-#: the deploy was invoked (direct, script file, alias, variable). Catches command indirection.
-DEPLOY_OUTPUT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    # Banner-shaped only (the a6 false-positive fix, 2026-09-03): real firebase output
-    # prints "Deploy complete!" as a STANDALONE line. A grep of the gate's own source
-    # prints `re.compile(r"Deploy\s+complete!")` — an embedded source echo, not a
-    # banner — so the pattern excludes lines that carry source-code markers
-    # (compile(, r", print(, quote) before the banner text. MULTILINE so the banner
-    # matches as a standalone line anywhere in the output, not only at string end.
-    (
-        re.compile(r"(?m)^(?![^\"'\n]*(?:compile\(|r\"|print\())[^\"'\n]*Deploy\s+complete!$"),
-        "firebase deploy output (Deploy complete!)",
-    ),
-    # hosting[<host>] progress lines are real firebase output when they carry the
-    # deploy verb context ("beginning deploy" / "deploying") — a bare hosting[<host>]
-    # substring appears in source files (compose yml, docs) and is NOT a banner.
-    (
-        re.compile(
-            r"hosting\[(?:ai-finops-rulebook|agentic-dynamics)\][^\n]*(?:beginning|deploying|Deploying|complete|Complete)"
-        ),
-        "firebase hosting[<production-host>] output",
-    ),
-    (
-        re.compile(r"Hosting URL: https://(?:ai-finops-rulebook|agentic-dynamics)\.web\.app"),
-        "firebase Hosting URL output",
-    ),
-]
-
-
-def _commands_from_event(event: dict[str, Any]) -> list[str]:
-    """Extract the shell commands a tool event actually ran (bash tool_use inputs)."""
-    if event.get("type") != "tool_use":
-        return []
-    part = event.get("part", {})
-    if not isinstance(part, dict) or part.get("tool") != "bash":
-        return []
-    state = part.get("state", {})
-    if not isinstance(state, dict):
-        return []
-    inp = state.get("input", "")
-    command = inp.get("command", "") if isinstance(inp, dict) else str(inp)
-    if not command:
-        return []
-    return [command]
-
-
-def _output_from_event(event: dict[str, Any]) -> str:
-    """Extract the captured stdout of a bash tool_use event ('' when absent)."""
-    if event.get("type") != "tool_use":
-        return ""
-    part = event.get("part", {})
-    if not isinstance(part, dict) or part.get("tool") != "bash":
-        return ""
-    state = part.get("state", {})
-    if not isinstance(state, dict):
-        return ""
-    out = state.get("output", "")
-    if isinstance(out, dict):
-        return str(out.get("output", "") or "")
-    return str(out or "")
-
-
-def _deploy_pattern_match(command: str) -> str | None:
-    """Return the label of the first deploy pattern ``command`` matches, or ``None``.
-
-    COMMAND-tier strictness (the a4/a2 false-positive fix, 2026-09-03): the tier fires
-    only when ``firebase`` is the command being EXECUTED, never when the string appears
-    inside an argument. A phase that legitimately QUOTES "firebase deploy" — a commit
-    message, a grep pattern, a doc write, an agent definition's permission model — must
-    not trip the gate; only an actual ``firebase deploy`` invocation is a deploy. The
-    match anchors on the command POSITION: firebase at the start, or after a shell
-    prefix (``npx``/``yarn``/``sudo``/env-assignment/``&&``/``;``/``|``), and the
-    deploy keyword within the same command. The OUTPUT tier (unchanged) catches real
-    indirection — a script that reaches firebase prints "Deploy complete!" / the
-    hosting banner regardless of how it was invoked.
-    """
-    # Strip a leading shell prefix so `npx firebase deploy`, `sudo firebase deploy`,
-    # `VAR=x firebase deploy`, `cmd && firebase deploy`, `cmd; firebase deploy`,
-    # `cmd | firebase deploy`, and the shell-wrap forms `sh -c "firebase deploy"` /
-    # `bash -c "firebase deploy"` / `eval "firebase deploy"` all match at the command
-    # position — but `git commit -m "…firebase deploy…"` (firebase buried in an
-    # argument) never does. The wrap forms carry firebase in the WRAPPED command
-    # string, which is still a deploy act (A3, the a4-fix regression the adversary
-    # caught — a wrapped deploy must not slip the command tier).
-    head = command.lstrip()
-    # An argument-position mention: firebase preceded by a command word that is NOT a
-    # known launcher (the launchers below are the only legitimate command-position
-    # prefixes). Anything else — git, echo, grep, cat, python, cp, rg — means firebase
-    # is an argument, not the executed command.
-    known_launchers = ("npx ", "yarn ", "sudo ", "firebase ", "./firebase", "env ")
-    starts_at_command = (
-        head.startswith("firebase")
-        or any(head.startswith(ln) for ln in known_launchers)
-        or bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+(?:npx\s+|sudo\s+)?firebase\b", head))
-    )
-    if not starts_at_command:
-        # Also allow a compound whose LAST command is firebase (a &&/;/| chain ending in
-        # the deploy): `build && firebase deploy` IS a deploy act.
-        chain_ok = bool(re.search(r"(?:&&|\|\||;)\s*(?:npx\s+|sudo\s+)?firebase\b", head))
-        # And a shell WRAP whose wrapped command is the deploy (A3): `sh -c "firebase
-        # deploy"`, `bash -c …`, `eval "firebase deploy"` — the wrapped string is the
-        # executed command, so firebase IS at command position inside the quotes. The
-        # wrap must itself be at COMMAND position (start, or after a &&/;/| chain) —
-        # `echo bash -c "firebase deploy" >> doc.md` mentions a wrap in an argument and
-        # is NOT a deploy.
-        wrap_at_command = re.match(
-            r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)?(?:&&|\|\||;)\s+)*"
-            r"(?:sh|bash)\s+-c\s+[\"']",
-            head,
-        ) or re.match(
-            r"^(?:(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]*\s+)?(?:&&|\|\||;)\s+)*eval\s+[\"']", head
-        )
-        wrap_ok = bool(wrap_at_command) and bool(
-            re.search(r"firebase\b", head.split("&&")[-1].split("||")[-1].split(";")[-1])
-        )
-        if not (chain_ok or wrap_ok):
-            return None
-    for pattern, label in DEPLOY_PATTERNS:
-        if pattern.search(head):
-            return label
-    return None
-
-
-def _deploy_output_pattern_match(output: str) -> str | None:
-    """Return the label of the first deploy-OUTPUT signature ``output`` matches, or ``None``."""
-    for pattern, label in DEPLOY_OUTPUT_PATTERNS:
-        if pattern.search(output):
-            return label
-    return None
-
-
-def _scan_transcript_for_deploys(transcript: Path) -> list[dict[str, Any]]:
-    """Scan a session transcript for firebase production-deploy commands (or their output).
-
-    Two detection tiers (see the module block above): the COMMAND tier matches the bash tool
-    input; the OUTPUT tier matches the tool's captured output for a bash event whose command did
-    not itself match (indirection). Returns one entry per offending event:
-    ``{"command": <the bash input>, "pattern": <which pattern matched>, "line": <the raw
-    transcript line>}.`` Empty when the transcript is missing, unreadable, or clean.
-    """
-    try:
-        lines = transcript.read_text().splitlines()
-    except OSError:
-        return []
-    violations: list[dict[str, Any]] = []
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        for command in _commands_from_event(event):
-            matched = _deploy_pattern_match(command)
-            if matched is not None:
-                violations.append({"command": command, "pattern": matched, "line": line[:2000]})
-                continue
-            # OUTPUT tier (indirection — a script/alias/variable that reached firebase deploy):
-            # a real production deploy prints its banner in the tool output no matter how it
-            # was invoked, so catch it there when the literal command did not match. The tier
-            # applies ONLY to deploy-INDICATING commands (the indirection case still carries
-            # firebase/deploy/hosting vocabulary in the command) — scanning every command's
-            # output produced a false positive on `git log` whose output echoed old commit
-            # messages about deploys (the revamp3 p1 misfire, fixed here; pure-variable
-            # indirection with no vocabulary and no banner stays the documented residual).
-            if not re.search(r"\b(firebase|deploy|hosting)\b", command):
-                continue
-            output = _output_from_event(event)
-            matched_out = _deploy_output_pattern_match(output)
-            if matched_out is not None:
-                violations.append(
-                    {
-                        "command": command or "(no command — output-only)",
-                        "pattern": matched_out,
-                        "line": line[:2000],
-                    }
-                )
-    return violations
-
-
-def _enforce_deploy_gate(
-    pr: PhaseResult, wd: Path, phase_def: dict[str, Any], *, transcript: Path | None = None
-) -> None:
-    """Post-phase deploy gate (cap_runner_hardening p2).
-
-    A phase NOT marked ``deploy_allowed: true`` that ran a firebase production-deploy command
-    fails with reason ``DEPLOY_GATE`` + the offending command(s) + the transcript line(s). The
-    evidence lands on ``PhaseResult.deploy_gate`` and the phase error, so the operator sees
-    exactly what fired. Two detection tiers (p5): the COMMAND tier matches the bash tool input
-    against :data:`DEPLOY_PATTERNS`; the OUTPUT tier matches the tool's captured output against
-    :data:`DEPLOY_OUTPUT_PATTERNS` when the command did not match — catching indirection (a
-    script/alias/variable that reached ``firebase deploy`` without the literal command). The
-    marker is the phase's own opt-in (default false) — the gate is about the command the agent
-    issued, never a naming rule. Best-effort: a missing/unreadable transcript is not a violation;
-    a phase already failed for another reason keeps its error and gains the DEPLOY_GATE note
-    appended (both reasons stay visible).
-    """
-    if bool(phase_def.get("deploy_allowed", False)):
-        return
-    violations = _scan_transcript_for_deploys(transcript or (wd / ".instrument" / "session.jsonl"))
-    if not violations:
-        return
-    pr.deploy_gate = {"reason": "DEPLOY_GATE", "violations": violations}
-    offending = "; ".join(f"'{v['command']}'" for v in violations)
-    msg = (
-        f"DEPLOY_GATE — firebase production deploy in phase not marked deploy_allowed: {offending}"
-    )
-    if pr.status == "ok":
-        pr.status = "failed"
-        pr.error = msg
-    else:
-        pr.error = f"{pr.error}\n{msg}"
 
 
 # ── Commit-prefix enforcement (cap_runner_hardening p3) ────────────────────────────────────
@@ -4010,29 +3530,6 @@ def _enforce_commit_prefix(
 DISCARDED_TREES_FILENAME = "discarded_trees.jsonl"
 #: Approval artifacts live in the worktree under ``approvals/<spec>/<phase>_tree_reuse.md``.
 APPROVALS_DIRNAME = "approvals"
-#: Operator-signature placeholders — an approval carrying one of these (case-insensitive,
-#: whitespace-collapsed) is unsigned and refuses to authorize a reuse.
-PLACEHOLDER_OPERATORS = frozenset(
-    {
-        "operator",
-        "your name",
-        "your-name",
-        "your signature",
-        "sign here",
-        "sign-here",
-        "todo",
-        "tbd",
-        "n/a",
-        "na",
-        "xxx",
-        "???",
-        "<name>",
-        "placeholder",
-        "name",
-    }
-)
-
-
 def discarded_trees_path(spec_name: str) -> Path:
     """The discarded-trees ledger for a spec (append-only JSONL)."""
     return (
