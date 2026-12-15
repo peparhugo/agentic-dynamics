@@ -297,9 +297,18 @@ def command_has_receipt(command: dict[str, Any]) -> bool:
     return isinstance(receipt, dict) and bool(receipt)
 
 
+def _sha_matches(approval_sha: str, run_sha: str) -> bool:
+    """Match full SHAs or the >=7-char prefixes approve_workflow accepts."""
+    a = (approval_sha or "").strip()
+    r = (run_sha or "").strip()
+    if not a or not r or min(len(a), len(r)) < 7:
+        return False
+    return r.startswith(a) or a.startswith(r)
+
+
 def _approval_records_decision(approval: dict[str, Any], run_sha: str) -> bool:
     """An approval counts only when it names the current candidate and decision purpose."""
-    if not run_sha or str(approval.get("candidate_sha") or "").strip() != run_sha:
+    if not _sha_matches(str(approval.get("candidate_sha") or ""), run_sha):
         return False
     return str(approval.get("purpose") or "") in {"", "checkpoint"}
 

@@ -156,6 +156,22 @@ def test_stale_approval_and_empty_completed_receipt_are_not_recorded(monkeypatch
     assert row["decision.receipt"] == "missing"
 
 
+def test_abbreviated_approval_sha_counts_as_a_recorded_receipt(monkeypatch, tmp_path):
+    """approve_workflow stores >=7-char prefixes; the receipt projection must match them."""
+    db_path = tmp_path / "control.db"
+    run_id, sha = _seed_awaiting(db_path)
+    db = ControlDB.open(db_path)
+    try:
+        db.record_approval(
+            run_id, gate_id="gate-d5", candidate_sha=sha[:12], operator="dr-seuss"
+        )
+    finally:
+        db.close()
+    _stub_glance(monkeypatch, db_path)
+
+    assert _row_for(glance.build_glance(object()), run_id)["decision.receipt"] == "recorded"
+
+
 def test_glance_decision_and_row_eligibility_follow_safe_actions(monkeypatch, tmp_path):
     """An unbound promotable offers cancel, never promote, on both glance surfaces."""
     db_path = tmp_path / "control.db"

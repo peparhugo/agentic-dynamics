@@ -676,11 +676,30 @@ def _age_label(started_at: Any, now: Any | None) -> str:
     return f"{seconds // 86400}d ago"
 
 
+def _owed_decision_rows(packet: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Decision rows that actually require a human choice.
+
+    ``cancel`` is a legal action for every active run, but merely running is not a decision
+    owed. Keep cancel only for an unbound promotable (where the room must show the blocked
+    advance); approve/promote rows always remain.
+    """
+    promotable = {
+        str(entry.get("run_id"))
+        for entry in packet.get("promotable_runs") or []
+        if isinstance(entry, Mapping) and entry.get("run_id")
+    }
+    return [
+        row
+        for row in decision_rows(packet)
+        if row.get("action") != "cancel" or str(row.get("run_id") or "") in promotable
+    ]
+
+
 def decision_actions(packet: Mapping[str, Any] | None) -> dict[str, str]:
     """The packet's legal one-action-per-run map; state alone never grants eligibility."""
     return {
         str(row["run_id"]): str(row["action"])
-        for row in decision_rows(packet or {})
+        for row in _owed_decision_rows(packet or {})
         if row.get("run_id") and row.get("action")
     }
 
@@ -814,7 +833,7 @@ def decision_summary(packet: Mapping[str, Any] | None) -> dict[str, Any]:
             "eligibility": "unknown",
         }
     epoch = int(packet.get("control_epoch", 0))
-    rows = decision_rows(packet)
+    rows = _owed_decision_rows(packet)
     if rows:
         row = rows[0]
         return {
@@ -931,10 +950,10 @@ def operational_snapshot(
         degraded=degraded or (),
     )
 
-    decisions = decision_rows(packet)
-    attention = decisions
-    attention_ids = {str(entry.get("run_id") or "") for entry in decisions}
     action_map = decision_actions(packet)
+    decisions = [row for row in decision_rows(packet) if row["run_id"] in action_map]
+    attention = decisions
+    attention_ids = set(action_map)
     # `active_runs` is the packet's complete non-terminal block, including promotable.  Do not
     # append the separate promotable projection to it: that would duplicate those rows on screen.
     active_runs = [
