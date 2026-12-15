@@ -3129,6 +3129,135 @@ textarea:focus {
   }
 }
 
+/* ── 17. Watchstation v0: My Watch right-edge HUD ──────────────────────────────────────── */
+.my-watch {
+  position: fixed;
+  top: var(--rail-height);
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+  display: flex;
+  flex-direction: column;
+  width: min(380px, 100vw);
+  border-left: 1px solid var(--border-strong);
+  background: var(--bg-1);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.28);
+  color: var(--text);
+}
+.my-watch[hidden] { display: none; }
+.my-watch-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+}
+.my-watch-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-3);
+}
+#my-watch-list-view { display: flex; flex-direction: column; gap: var(--sp-3); }
+#my-watch-list-view[hidden], #my-watch-evidence[hidden] { display: none; }
+.watch-source, .watch-verdict {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-2);
+}
+.watch-source[data-source-state="fresh"] { border-left: 4px solid var(--status-done); }
+.watch-source[data-source-state="stale"] { border-left: 4px dashed var(--attention-stalled); }
+.watch-source[data-source-state="unknown"] { border-left: 4px dashed var(--status-unknown); }
+.watch-verdict[data-verdict="pending"] { border-left: 4px solid var(--accent); }
+.watch-verdict[data-verdict="none"] { border-left: 4px solid var(--status-done); }
+.watch-verdict[data-verdict="stale"], .watch-verdict[data-verdict="unknown"] {
+  border-left: 4px dashed var(--attention-stalled);
+}
+.watch-shape {
+  flex: 0 0 auto;
+  min-width: 1.25rem;
+  font-family: var(--font-mono);
+  font-size: var(--fs-metric);
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+}
+.watch-source-label, .watch-verdict-label { display: block; font-family: var(--font-mono); font-size: var(--fs-small); }
+.watch-detail { margin: 2px 0 0; font-size: var(--fs-small); color: var(--text-muted); overflow-wrap: anywhere; }
+.watch-note { margin: 0; padding: var(--sp-2); border: 1px dashed var(--border-strong); border-radius: var(--radius-sm); font-size: var(--fs-small); color: var(--text-muted); }
+.watch-section { display: flex; flex-direction: column; gap: var(--sp-2); }
+.watch-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+.watch-item { margin: 0; padding: 0; }
+.watch-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  min-height: var(--touch-target);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-2);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.watch-row:hover { border-color: var(--accent); }
+.watch-row-top { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.watch-row-title { font-weight: 600; overflow-wrap: anywhere; }
+.watch-meta { font-family: var(--font-mono); font-size: var(--fs-small); color: var(--text-muted); overflow-wrap: anywhere; }
+.watch-badge {
+  padding: 1px var(--sp-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: var(--fs-eyebrow);
+  color: var(--text);
+}
+.watch-update { display: flex; align-items: flex-start; gap: var(--sp-2); padding: var(--sp-2); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); }
+.watch-update-body { min-width: 0; }
+.watch-update-label { display: block; font-family: var(--font-mono); font-size: var(--fs-small); }
+.watch-updates .watch-muted, .watch-muted { font-size: var(--fs-small); color: var(--text-muted); }
+.watch-health summary { cursor: pointer; font-size: var(--fs-small); color: var(--text-muted); }
+.watch-profile summary { cursor: pointer; font-size: var(--fs-small); color: var(--text-muted); }
+.watch-profile-form { display: flex; flex-direction: column; gap: var(--sp-2); margin-top: var(--sp-2); }
+.watch-profile-form label { display: flex; flex-direction: column; gap: 2px; font-size: var(--fs-small); }
+.watch-profile-form textarea { width: 100%; box-sizing: border-box; }
+.watch-profile-form .form-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.my-watch.watch-compact .watch-row { padding: var(--sp-1) var(--sp-2); }
+.my-watch.watch-compact .watch-meta { font-size: var(--fs-eyebrow); }
+.my-watch.watch-compact .watch-detail { font-size: var(--fs-eyebrow); }
+.watch-evidence { display: flex; flex-direction: column; gap: var(--sp-2); }
+.watch-evidence-actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.watch-evidence-facts { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); margin: 0; }
+.watch-evidence-fact { padding: var(--sp-2); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-2); }
+.watch-evidence-fact dt { font-size: var(--fs-eyebrow); text-transform: uppercase; color: var(--text-faint); }
+.watch-evidence-fact dd { margin: 2px 0 0; font-family: var(--font-mono); font-size: var(--fs-small); overflow-wrap: anywhere; }
+.watch-warning { margin: 0; padding: var(--sp-2); border-left: 4px solid var(--attention-stalled); background: var(--bg-2); font-size: var(--fs-small); }
+.watch-error { color: var(--status-failed); font-size: var(--fs-small); }
+@media (max-width: 759px) {
+  .my-watch {
+    top: var(--rail-height);
+    left: 0;
+    right: 0;
+    bottom: calc(var(--tabbar-height) + env(safe-area-inset-bottom));
+    width: auto;
+    border-left: 0;
+    border-top: 1px solid var(--border-strong);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .my-watch, .watch-row { transition: none; }
+}
+
 @media (forced-colors: active) {
   /* The unknown token must stay legible in forced-colors: shape (italic) + text carry it. */
   .run-value-unknown,

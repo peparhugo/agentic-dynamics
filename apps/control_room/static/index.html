@@ -21,7 +21,7 @@
   3. The read/act boundary is stated in markup, not only in CSS: READ ONLY / INTERACTIVE mode
      line, danger-styled irreversible actions, and the typed-confirmation door (design §3.4).
 
-  No build step: six classic scripts, loaded so that each one's dependencies are already
+  No build step: seven classic scripts, loaded so that each one's dependencies are already
   defined when it runs (core -> keyed list -> fleet vocabulary -> shell -> detail sheet -> app),
   and so the chrome is interactive before the polling data layer starts.
 -->
@@ -78,6 +78,9 @@
       </div>
 
       <div class="rail-actions">
+        <button id="watch-toggle" class="icon-button watch-toggle" type="button" aria-expanded="false" aria-controls="my-watch" title="Open My Watch (Alt+W)">
+          <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5C6.5 5 2.5 9.2 2.5 12s4 7 9.5 7 9.5-4.2 9.5-7-4-7-9.5-7Zm0 11a4 4 0 1 1 0-8 4 4 0 0 1 0 8Z"/></svg><span class="sr-only">Open My Watch</span>
+        </button>
         <button id="theme-toggle" class="icon-button" type="button" aria-pressed="false" title="Toggle light theme">
           <svg class="icon-svg" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.5 14.3A8.5 8.5 0 0 1 9.7 3.5a8.5 8.5 0 1 0 10.8 10.8Z"/></svg><span class="sr-only">Toggle light or dark theme</span>
         </button>
@@ -715,6 +718,81 @@
 
   </div>
 
+  <!-- ── Watchstation v0 — right-edge My Watch HUD (read-first; not a board) ─────────────── -->
+  <aside id="my-watch" class="my-watch" role="complementary" aria-labelledby="my-watch-title" data-open="false" hidden>
+    <header class="my-watch-header">
+      <div>
+        <span class="eyebrow">Watchstation</span>
+        <h2 id="my-watch-title">MY WATCH</h2>
+      </div>
+      <button id="my-watch-close" class="icon-button my-watch-close" type="button" aria-label="Close My Watch">
+        <span aria-hidden="true">✕</span>
+      </button>
+    </header>
+    <div class="my-watch-body">
+      <div id="my-watch-list-view">
+        <section id="my-watch-source" class="watch-source" data-source-state="unknown" role="status" aria-live="polite">
+          <span id="my-watch-source-shape" class="watch-shape" aria-hidden="true">?</span>
+          <div>
+            <strong id="my-watch-source-label" class="watch-source-label">SOURCE UNKNOWN</strong>
+            <p id="my-watch-source-detail" class="watch-detail">No source snapshot yet.</p>
+          </div>
+        </section>
+        <p id="my-watch-focus-note" class="watch-note" hidden>Protected focus is on — quiet updates and fleet health are hidden; decisions remain visible.</p>
+        <section class="watch-section" aria-labelledby="my-watch-decisions-title">
+          <h3 id="my-watch-decisions-title">Needs you</h3>
+          <div id="my-watch-verdict" class="watch-verdict" data-verdict="loading" role="status" aria-live="polite">
+            <span id="my-watch-verdict-shape" class="watch-shape" aria-hidden="true">…</span>
+            <div>
+              <strong id="my-watch-verdict-label" class="watch-verdict-label">CHECKING SOURCE</strong>
+              <p id="my-watch-verdict-detail" class="watch-detail">Waiting for the current snapshot.</p>
+            </div>
+          </div>
+          <ul id="my-watch-decisions" class="watch-list" aria-label="Decisions waiting"></ul>
+          <p id="my-watch-decisions-empty" class="empty-state" hidden></p>
+        </section>
+        <section id="my-watch-updates-section" class="watch-section watch-quiet" aria-labelledby="my-watch-updates-title">
+          <h3 id="my-watch-updates-title">Watcher updates</h3>
+          <ul id="my-watch-updates" class="watch-list watch-updates"></ul>
+        </section>
+        <details id="my-watch-health-section" class="watch-section watch-quiet watch-health">
+          <summary id="my-watch-health-summary">Fleet health — unknown</summary>
+          <p id="my-watch-health-detail" class="watch-detail">No snapshot; fleet health is not established.</p>
+        </details>
+        <details id="my-watch-profile" class="watch-section watch-profile">
+          <summary>Operator profile</summary>
+          <form id="my-watch-profile-form" class="watch-profile-form">
+            <label>
+              <span>Responsibilities (one per line)</span>
+              <textarea id="watch-responsibilities" rows="2" maxlength="2000" placeholder="e.g. release owner"></textarea>
+            </label>
+            <label>
+              <span>Watched scope (one per line)</span>
+              <textarea id="watch-scope" rows="2" maxlength="2000" placeholder="e.g. spec name or run id"></textarea>
+            </label>
+            <label class="check-label"><input id="watch-compact" type="checkbox"> Compact display</label>
+            <label class="check-label"><input id="watch-show-updates" type="checkbox" checked> Show watcher updates</label>
+            <label class="check-label"><input id="watch-protected-focus" type="checkbox"> Protected focus — hide quiet updates while open</label>
+            <div class="form-actions">
+              <button id="watch-profile-save" class="primary-action" type="submit">Save profile</button>
+              <button id="watch-profile-reset" type="button">Reset</button>
+            </div>
+            <output id="watch-profile-status" class="inline-result" aria-live="polite"></output>
+            <p class="boundary-copy">Local presentation preference only — not an assignment, permission or approval authority.</p>
+          </form>
+        </details>
+      </div>
+      <section id="my-watch-evidence" class="watch-evidence" aria-labelledby="my-watch-evidence-title" hidden>
+        <div class="watch-evidence-actions">
+          <button id="my-watch-back" class="secondary-action" type="button">← Back</button>
+          <button id="my-watch-open-operations" class="secondary-action" type="button">Open Operations board</button>
+        </div>
+        <h3 id="my-watch-evidence-title">SOURCE EVIDENCE</h3>
+        <div id="my-watch-evidence-content"></div>
+      </section>
+    </div>
+  </aside>
+
   <!-- ── System overflow (Registry + Queue actions) — design §7.2 ──────────────────────────
        Bottom sheet on mobile, centered panel on desktop. Registry is read-only by
        construction; Queue actions are the only actuation here and carry §3.4 gating.
@@ -843,5 +921,6 @@
   <script src="/static/shell.js"></script>
   <script src="/static/detail-sheet.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/watchstation.js"></script>
 </body>
 </html>
